@@ -22,10 +22,13 @@ android {
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
 
-        // The optional QNN/HTP stereo backend targets current 64-bit Snapdragon devices.
-        // Keep the normal multi-ABI package when the private backend is excluded.
-        if (gradle.ext.hasStereo3dAi) {
-            ndk.abiFilters 'arm64-v8a'
+        // Focus on arm64-v8a for embedded EasyTier native binary & faster CI builds.
+        ndk.abiFilters 'arm64-v8a'
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 
@@ -133,9 +136,8 @@ android {
             // is to please change the applicationId before you publish.
             //
             // TL;DR: Leave the following line alone!
-            applicationIdSuffix ".unofficialA"
-//            resValue "string", "app_label", "安兔兔·月光"
-            resValue "string", "app_label", "月光·阿西西"
+            applicationIdSuffix ".hachimi"
+            resValue "string", "app_label", "Hachimi"
             resValue "string", "app_label_root", "Moonlight (Root)"
 
             minifyEnabled true

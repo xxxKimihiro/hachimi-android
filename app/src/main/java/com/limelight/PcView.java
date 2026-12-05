@@ -109,6 +109,7 @@ public class PcView extends Activity {
             "home_host_landscape_list_mode";
     private static final String ADD_HOST_SELECTION = "__moonlight_add_host__";
     private static final int PORTRAIT_HOST_LIST_MIN_HEIGHT_DP = 88;
+    private static final int REQUEST_HACHIMI_HUB = 48103;
 
     private AlertDialog pairingDialog;
     private PcGridAdapter pcGridAdapter;
@@ -138,6 +139,7 @@ public class PcView extends Activity {
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
     private boolean autoUpdateCheckStarted;
     private boolean redirectingToBackgroundStream;
+    private String pendingAutoConnectHostUuid;
     private final InputManager.InputDeviceListener inputDeviceListener = new InputManager.InputDeviceListener() {
         @Override
         public void onInputDeviceAdded(int deviceId) {
@@ -240,10 +242,16 @@ public class PcView extends Activity {
         if(!TextUtils.isEmpty(pref.screenLabel)){
             tx_label.setText(pref.screenLabel);
         }
+        ImageButton hachimiButton = findViewById(R.id.hachimiButton);
         ImageButton settingsButton = findViewById(R.id.settingsButton);
         ImageButton helpButton = findViewById(R.id.helpButton);
         ImageButton axButton = findViewById(R.id.axiButton);
         axButton.setVisibility(View.VISIBLE);
+        if (hachimiButton != null) {
+            hachimiButton.setOnClickListener(v ->
+                    startActivityForResult(new Intent(PcView.this, com.limelight.hachimi.HachimiHubActivity.class),
+                            REQUEST_HACHIMI_HUB));
+        }
         settingsButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -715,7 +723,8 @@ public class PcView extends Activity {
                     // Stop updates and wait while pairing
                     stopComputerUpdates(true);
 
-                    httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
+                    ComputerDetails.AddressTuple targetAddress = ServerHelper.getCurrentAddressFromComputer(computer);
+                    httpConn = new NvHTTP(targetAddress,
                             computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
                             PlatformBinding.getCryptoProvider(PcView.this));
                     httpConn.setClientName(DeviceUtils.getManufacturer()+"-"+DeviceUtils.getModel());
@@ -726,6 +735,11 @@ public class PcView extends Activity {
                     }
                     else {
                         final String pinStr = PairingManager.generatePinString();
+                        if (targetAddress != null
+                                && "127.0.0.1".equals(targetAddress.address)
+                                && com.limelight.hachimi.HachimiTunnelService.hasActiveTunnel()) {
+                            com.limelight.hachimi.HachimiTunnelService.tryAutoApprovePin(pinStr);
+                        }
 
                         runOnUiThread(() -> pairingDialog = AppDialog.showMessage(
                                 PcView.this,
@@ -968,6 +982,29 @@ public class PcView extends Activity {
         // Notify the view that the data has changed
         pcGridAdapter.notifyDataSetChanged();
         syncHomeHosts();
+
+        if (inForeground
+                && pendingAutoConnectHostUuid != null
+                && pendingAutoConnectHostUuid.equals(details.uuid)
+                && details.state == ComputerDetails.State.ONLINE
+                && details.activeAddress != null) {
+            pendingAutoConnectHostUuid = null;
+            ComputerObject targetObj = existingEntry != null ? existingEntry : new ComputerObject(details);
+            activateComputer(targetObj, hostCarousel);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_HACHIMI_HUB && resultCode == RESULT_OK && data != null) {
+            String hostUuid = data.getStringExtra(com.limelight.hachimi.HachimiHubActivity.RESULT_HOST_UUID);
+            if (!TextUtils.isEmpty(hostUuid)) {
+                selectedHostKey = hostUuid;
+                hostSelectionExplicit = true;
+                pendingAutoConnectHostUuid = hostUuid;
+            }
+        }
     }
 
     private void activateComputer(ComputerObject computer, View sourceView) {

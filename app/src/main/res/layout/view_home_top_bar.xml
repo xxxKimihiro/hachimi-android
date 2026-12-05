@@ -20,13 +20,28 @@
         android:textStyle="bold" />
 
     <ImageButton
+        android:id="@+id/hachimiButton"
+        android:layout_width="@dimen/home_header_action_size"
+        android:layout_height="@dimen/home_header_action_size"
+        android:background="@drawable/bg_home_circle_button"
+        android:contentDescription="@string/home_action_hachimi"
+        android:focusable="true"
+        android:nextFocusDown="@id/hostCarousel"
+        android:nextFocusRight="@id/settingsButton"
+        android:padding="10dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_hachimi_tunnel" />
+
+    <ImageButton
         android:id="@+id/settingsButton"
         android:layout_width="@dimen/home_header_action_size"
         android:layout_height="@dimen/home_header_action_size"
+        android:layout_marginStart="@dimen/home_header_action_gap"
         android:background="@drawable/bg_home_circle_button"
         android:contentDescription="@string/home_action_settings"
         android:focusable="true"
         android:nextFocusDown="@id/hostCarousel"
+        android:nextFocusLeft="@id/hachimiButton"
         android:nextFocusRight="@id/helpButton"
         android:padding="11dp"
         android:scaleType="centerInside"
