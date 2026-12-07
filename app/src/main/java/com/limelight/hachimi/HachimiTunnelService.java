@@ -20,13 +20,14 @@ import com.limelight.R;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
  * Foreground service keeping the --no-tun EasyTier process and HostControlClient alive
- * when the user switches to Moonlight streaming or puts the app in the background.
+ * for both zero-server private room mode and optional signaling mode.
  */
 public final class HachimiTunnelService extends Service {
     public enum State {
@@ -46,6 +47,9 @@ public final class HachimiTunnelService extends Service {
     }
 
     private static final String ACTION_CONNECT = "com.limelight.hachimi.ACTION_CONNECT";
+    private static final String ACTION_CONNECT_ROOM = "com.limelight.hachimi.ACTION_CONNECT_ROOM";
+    private static final String ACTION_DISCOVER = "com.limelight.hachimi.ACTION_DISCOVER";
+    private static final String ACTION_STOP_DISCOVERY = "com.limelight.hachimi.ACTION_STOP_DISCOVERY";
     private static final String ACTION_DISCONNECT = "com.limelight.hachimi.ACTION_DISCONNECT";
 
     private static final String EXTRA_SIGNALING_URL = "signaling_url";
@@ -54,13 +58,19 @@ public final class HachimiTunnelService extends Service {
     private static final String EXTRA_HOST_NAME = "host_name";
     private static final String EXTRA_SESSION_JSON = "session_json";
     private static final String EXTRA_CURTAIN_JSON = "curtain_json";
+    private static final String EXTRA_ROOM_NAME = "room_name";
+    private static final String EXTRA_ROOM_SECRET = "room_secret";
+    private static final String EXTRA_LOCAL_VIP = "local_vip";
+    private static final String EXTRA_TARGET_VIP = "target_vip";
 
     private static final String CHANNEL_ID = "hachimi_tunnel";
     private static final int NOTIFICATION_ID = 48101;
     private static final long CONTROL_WAIT_TIMEOUT_MS = 15000L;
+    private static final long DISCOVERY_WAIT_TIMEOUT_MS = 10000L;
 
     private static final CopyOnWriteArraySet<TunnelListener> listeners = new CopyOnWriteArraySet<>();
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final Object discoveryLock = new Object();
 
     private static volatile HachimiTunnelService activeInstance;
     private static volatile State currentState = State.IDLE;
@@ -68,6 +78,8 @@ public final class HachimiTunnelService extends Service {
     private static volatile int activeLocalBasePort = 0;
     private static volatile String activeSessionId = "";
     private static volatile String lastErrorMessage = "";
+    private static volatile boolean discoveryStarting = false;
+    private static volatile String discoveryLastError = "";
 
     private final Gson gson = new Gson();
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -77,6 +89,8 @@ public final class HachimiTunnelService extends Service {
     private String currentSignalingUrl = "";
     private String currentAccessToken = "";
     private String currentDeviceName = "Hachimi-Android";
+    private boolean discoveryOnly = false;
+    private String activeDiscoverySignature = "";
     private int connectionGeneration = 0;
 
     public static void addListener(TunnelListener listener) {
@@ -111,15 +125,137 @@ public final class HachimiTunnelService extends Service {
         return lastErrorMessage;
     }
 
+    public static boolean isDiscovering() {
+        HachimiTunnelService inst = activeInstance;
+        return inst != null
+                && inst.discoveryOnly
+                && inst.processManager != null
+                && inst.processManager.isRunning();
+    }
+
     public static boolean hasActiveTunnel() {
         HachimiTunnelService inst = activeInstance;
         return inst != null
+                && !inst.discoveryOnly
                 && currentState == State.CONNECTED
                 && inst.processManager != null
                 && inst.processManager.isRunning()
                 && inst.controlClient != null
                 && activeLocalBasePort > 0
                 && !activeSessionId.isEmpty();
+    }
+
+    /**
+     * Zero-server private room discovery entry point: joins the room in `--no-tun` mode
+     * without port forwarding so online peers can be queried via `queryPeers(context)`.
+     */
+    public static void startDiscovery(Context context) {
+        if (currentState == State.CONNECTED || currentState == State.CONNECTING) {
+            // Streaming tunnel is already in the room; keep it intact and query its RPC directly.
+            synchronized (discoveryLock) {
+                discoveryStarting = false;
+                discoveryLastError = "";
+                discoveryLock.notifyAll();
+            }
+            return;
+        }
+
+        Context appContext = context.getApplicationContext();
+        HachimiPrefs prefs = new HachimiPrefs(appContext);
+        String roomName = prefs.getRoomName();
+        String roomSecret = prefs.getRoomSecret();
+        String localVirtualIp = prefs.getLocalRoomVirtualIp();
+        String deviceName = prefs.getDeviceName();
+
+        synchronized (discoveryLock) {
+            discoveryStarting = true;
+            discoveryLastError = "";
+        }
+
+        Intent intent = new Intent(appContext, HachimiTunnelService.class);
+        intent.setAction(ACTION_DISCOVER);
+        intent.putExtra(EXTRA_ROOM_NAME, roomName);
+        intent.putExtra(EXTRA_ROOM_SECRET, roomSecret);
+        intent.putExtra(EXTRA_LOCAL_VIP, localVirtualIp);
+        intent.putExtra(EXTRA_DEVICE_NAME, deviceName);
+        startServiceCompat(appContext, intent);
+    }
+
+    public static void stopDiscovery(Context context) {
+        HachimiTunnelService inst = activeInstance;
+        if (inst == null || !inst.discoveryOnly || currentState != State.IDLE) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        Intent intent = new Intent(appContext, HachimiTunnelService.class);
+        intent.setAction(ACTION_STOP_DISCOVERY);
+        appContext.startService(intent);
+    }
+
+    /**
+     * Queries online peers in the current EasyTier room via `libeasytier_cli.so`.
+     * Must be invoked from a background thread.
+     */
+    public static List<HachimiModels.RoomPeerInfo> queryPeers(Context context) throws IOException {
+        Context appContext = context.getApplicationContext();
+        long deadline = System.currentTimeMillis() + DISCOVERY_WAIT_TIMEOUT_MS;
+
+        synchronized (discoveryLock) {
+            while (discoveryStarting) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    throw new IOException("等待 EasyTier 房间发现节点就绪超时");
+                }
+                try {
+                    discoveryLock.wait(Math.min(remaining, 300L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("等待房间扫描被中断", e);
+                }
+            }
+            if (!discoveryLastError.isEmpty()) {
+                throw new IOException(discoveryLastError);
+            }
+        }
+
+        HachimiTunnelService inst = activeInstance;
+        if (inst == null || inst.processManager == null || !inst.processManager.isRunning()) {
+            throw new IOException("EasyTier 尚未加入房间，请先点击「扫描在线电脑」");
+        }
+        return inst.processManager.queryRoomPeers(appContext);
+    }
+
+    /**
+     * Zero-server private room connect entry point: connects directly to `targetVirtualIp`
+     * inside the shared room, derives `controlToken` via `deriveRoomControlToken(roomName, roomSecret)`,
+     * applies the privacy curtain, starts 5s heartbeat, and supports auto-PIN + EndSession teardown.
+     */
+    public static void connectRoomHost(
+            Context context,
+            String roomName,
+            String roomSecret,
+            String targetVirtualIp,
+            String targetHostname,
+            HachimiModels.CurtainConfig curtain
+    ) {
+        Context appContext = context.getApplicationContext();
+        HachimiPrefs prefs = new HachimiPrefs(appContext);
+        Gson gson = new Gson();
+
+        Intent intent = new Intent(appContext, HachimiTunnelService.class);
+        intent.setAction(ACTION_CONNECT_ROOM);
+        intent.putExtra(EXTRA_ROOM_NAME, roomName == null ? "" : roomName.trim());
+        intent.putExtra(EXTRA_ROOM_SECRET, roomSecret == null ? "" : roomSecret.trim());
+        intent.putExtra(EXTRA_LOCAL_VIP, prefs.getLocalRoomVirtualIp());
+        intent.putExtra(EXTRA_TARGET_VIP, HachimiModels.stripCidr(targetVirtualIp));
+        intent.putExtra(EXTRA_DEVICE_NAME, prefs.getDeviceName());
+        intent.putExtra(EXTRA_HOST_NAME,
+                (targetHostname == null || targetHostname.trim().isEmpty())
+                        ? HachimiModels.stripCidr(targetVirtualIp)
+                        : targetHostname.trim());
+        intent.putExtra(EXTRA_CURTAIN_JSON, gson.toJson(
+                curtain != null ? curtain : HachimiModels.CurtainConfig.virtualDisplayBlackout()));
+        startServiceCompat(appContext, intent);
     }
 
     public static void startTunnel(
@@ -142,11 +278,7 @@ public final class HachimiTunnelService extends Service {
         intent.putExtra(EXTRA_CURTAIN_JSON, gson.toJson(
                 curtainConfig != null ? curtainConfig : HachimiModels.CurtainConfig.virtualDisplayBlackout()));
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent);
-        } else {
-            context.startService(intent);
-        }
+        startServiceCompat(context, intent);
     }
 
     public static void disconnect(Context context) {
@@ -156,10 +288,14 @@ public final class HachimiTunnelService extends Service {
         Context appContext = context.getApplicationContext();
         Intent intent = new Intent(appContext, HachimiTunnelService.class);
         intent.setAction(ACTION_DISCONNECT);
+        startServiceCompat(appContext, intent);
+    }
+
+    private static void startServiceCompat(Context context, Intent intent) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            appContext.startForegroundService(intent);
+            context.startForegroundService(intent);
         } else {
-            appContext.startService(intent);
+            context.startService(intent);
         }
     }
 
@@ -290,6 +426,41 @@ public final class HachimiTunnelService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_STOP_DISCOVERY.equals(action)) {
+            final int gen = connectionGeneration;
+            executor.execute(() -> performStopDiscoveryIfIdle(gen));
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_DISCOVER.equals(action) && intent != null) {
+            startForegroundCompat(buildNotification("正在房间内扫描在线电脑..."));
+            final String roomName = intent.getStringExtra(EXTRA_ROOM_NAME);
+            final String roomSecret = intent.getStringExtra(EXTRA_ROOM_SECRET);
+            final String localVip = intent.getStringExtra(EXTRA_LOCAL_VIP);
+            final String deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME);
+            final int gen = ++connectionGeneration;
+
+            executor.execute(() -> performDiscover(gen, roomName, roomSecret, localVip, deviceName));
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_CONNECT_ROOM.equals(action) && intent != null) {
+            startForegroundCompat(buildNotification("正在建立 Hachimi 房间 P2P 隧道..."));
+            final String roomName = intent.getStringExtra(EXTRA_ROOM_NAME);
+            final String roomSecret = intent.getStringExtra(EXTRA_ROOM_SECRET);
+            final String localVip = intent.getStringExtra(EXTRA_LOCAL_VIP);
+            final String targetVip = intent.getStringExtra(EXTRA_TARGET_VIP);
+            final String deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME);
+            final String hostName = intent.getStringExtra(EXTRA_HOST_NAME);
+            final String curtainJson = intent.getStringExtra(EXTRA_CURTAIN_JSON);
+            final int gen = ++connectionGeneration;
+
+            executor.execute(() -> performConnectRoom(
+                    gen, roomName, roomSecret, localVip, targetVip, deviceName, hostName, curtainJson
+            ));
+            return START_NOT_STICKY;
+        }
+
         if (ACTION_CONNECT.equals(action) && intent != null) {
             startForegroundCompat(buildNotification("正在建立 Hachimi P2P 隧道..."));
             final String signalingUrl = intent.getStringExtra(EXTRA_SIGNALING_URL);
@@ -309,6 +480,178 @@ public final class HachimiTunnelService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void performDiscover(
+            int gen,
+            String roomName,
+            String roomSecret,
+            String localVip,
+            String deviceName
+    ) {
+        try {
+            if (currentState == State.CONNECTED || currentState == State.CONNECTING) {
+                return;
+            }
+            String rawBackupPeers = new HachimiPrefs(this).getCustomBackupPeers();
+            List<String> extraPeerUris = parseBackupPeerUris(rawBackupPeers);
+            String sig = (roomName == null ? "" : roomName.trim())
+                    + "|" + (roomSecret == null ? "" : roomSecret.trim())
+                    + "|" + (localVip == null ? "" : localVip.trim())
+                    + "|" + rawBackupPeers;
+
+            if (discoveryOnly
+                    && processManager != null
+                    && processManager.isRunning()
+                    && sig.equals(activeDiscoverySignature)) {
+                return;
+            }
+
+            teardownActiveSessionOnly();
+
+            String effectiveName = (deviceName == null || deviceName.trim().isEmpty())
+                    ? "Hachimi-Android" : deviceName.trim();
+            processManager.startRoomDiscovery(
+                    this,
+                    roomName,
+                    roomSecret,
+                    localVip,
+                    effectiveName,
+                    extraPeerUris
+            );
+            if (gen != connectionGeneration) {
+                return;
+            }
+            processManager.waitForRpcPort(DISCOVERY_WAIT_TIMEOUT_MS);
+            if (gen != connectionGeneration) {
+                return;
+            }
+
+            discoveryOnly = true;
+            activeDiscoverySignature = sig;
+            updateNotification("已加入房间 " + (roomName == null ? "" : roomName.trim()) + " · 正在发现电脑");
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            LimeLog.warning("Hachimi room discovery startup failed: " + msg);
+            synchronized (discoveryLock) {
+                discoveryLastError = msg;
+            }
+            if (processManager != null) {
+                processManager.stop();
+            }
+            discoveryOnly = false;
+            activeDiscoverySignature = "";
+            if (currentState == State.IDLE) {
+                stopForegroundAndSelf();
+            }
+        } finally {
+            synchronized (discoveryLock) {
+                discoveryStarting = false;
+                discoveryLock.notifyAll();
+            }
+        }
+    }
+
+    private void performStopDiscoveryIfIdle(int gen) {
+        if (gen != connectionGeneration || !discoveryOnly || currentState != State.IDLE) {
+            return;
+        }
+        teardownActiveSessionOnly();
+        stopForegroundAndSelf();
+    }
+
+    private void performConnectRoom(
+            int gen,
+            String roomName,
+            String roomSecret,
+            String localVip,
+            String targetVip,
+            String deviceName,
+            String hostName,
+            String curtainJson
+    ) {
+        teardownActiveSessionOnly();
+        clearPendingDiscoveryError();
+
+        if (roomName == null || roomName.trim().isEmpty()
+                || roomSecret == null || roomSecret.trim().isEmpty()
+                || targetVip == null || targetVip.trim().isEmpty()) {
+            publishError("房间口令或目标主机虚拟 IP 不能为空");
+            stopForegroundAndSelf();
+            return;
+        }
+
+        HachimiModels.CurtainConfig curtainConfig =
+                gson.fromJson(curtainJson, HachimiModels.CurtainConfig.class);
+
+        currentSignalingUrl = "";
+        currentAccessToken = "";
+        currentDeviceName = (deviceName == null || deviceName.trim().isEmpty())
+                ? "Hachimi-Android" : deviceName.trim();
+        discoveryOnly = false;
+        activeDiscoverySignature = "";
+
+        String cleanTargetIp = HachimiModels.stripCidr(targetVip);
+        activeHostName = (hostName == null || hostName.trim().isEmpty()) ? cleanTargetIp : hostName.trim();
+        activeSessionId = "room-" + UUID.randomUUID().toString();
+        activeLocalBasePort = 0;
+        lastErrorMessage = "";
+        publishState(State.CONNECTING, activeHostName, 0, activeSessionId, "");
+
+        try {
+            String rawBackupPeers = new HachimiPrefs(this).getCustomBackupPeers();
+            List<String> extraPeerUris = parseBackupPeerUris(rawBackupPeers);
+
+            EasyTierProcessManager.LocalPorts ports = processManager.startRoomConnect(
+                    this,
+                    roomName.trim(),
+                    roomSecret.trim(),
+                    localVip,
+                    cleanTargetIp,
+                    currentDeviceName,
+                    extraPeerUris
+            );
+            if (gen != connectionGeneration) {
+                return;
+            }
+
+            long startMs = System.currentTimeMillis();
+            processManager.waitForControlPort(CONTROL_WAIT_TIMEOUT_MS);
+            if (gen != connectionGeneration) {
+                return;
+            }
+
+            String controlToken = HachimiModels.deriveRoomControlToken(roomName, roomSecret);
+            HostControlClient client = new HostControlClient(ports.localControlPort, controlToken);
+            long curtainDeadline = Math.max(
+                    startMs + CONTROL_WAIT_TIMEOUT_MS,
+                    System.currentTimeMillis() + 8000L
+            );
+            applyCurtainWithMeshRetry(client, activeSessionId, curtainConfig, curtainDeadline);
+            if (gen != connectionGeneration) {
+                return;
+            }
+
+            controlClient = client;
+            activeLocalBasePort = ports.sunshinePorts.httpPort();
+            processManager.startHeartbeat(client, activeSessionId);
+
+            updateNotification("已连接 " + activeHostName + " · 127.0.0.1:" + activeLocalBasePort);
+            publishState(State.CONNECTED, activeHostName, activeLocalBasePort, activeSessionId, "");
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LimeLog.severe("Hachimi room tunnel connect failed: " + e.getMessage());
+            processManager.stop();
+            controlClient = null;
+            activeLocalBasePort = 0;
+            publishError(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            stopForegroundAndSelf();
+        }
+    }
+
     private void performConnect(
             int gen,
             String signalingUrl,
@@ -320,6 +663,7 @@ public final class HachimiTunnelService extends Service {
     ) {
         // Tear down any existing session cleanly before starting a new one
         teardownActiveSessionOnly();
+        clearPendingDiscoveryError();
 
         HachimiModels.CreateSessionResponse sessionResp =
                 gson.fromJson(sessionJson, HachimiModels.CreateSessionResponse.class);
@@ -336,6 +680,8 @@ public final class HachimiTunnelService extends Service {
         currentAccessToken = accessToken == null ? "" : accessToken;
         currentDeviceName = (deviceName == null || deviceName.trim().isEmpty())
                 ? "Hachimi-Android" : deviceName.trim();
+        discoveryOnly = false;
+        activeDiscoverySignature = "";
 
         activeHostName = hostName == null ? "Remote PC" : hostName;
         activeSessionId = sessionResp.grant.sessionId == null ? "" : sessionResp.grant.sessionId;
@@ -363,7 +709,11 @@ public final class HachimiTunnelService extends Service {
             }
 
             HostControlClient client = new HostControlClient(ports.localControlPort, sessionResp.controlToken);
-            applyCurtainWithMeshRetry(client, activeSessionId, curtainConfig, startMs + CONTROL_WAIT_TIMEOUT_MS);
+            long curtainDeadline = Math.max(
+                    startMs + CONTROL_WAIT_TIMEOUT_MS,
+                    System.currentTimeMillis() + 8000L
+            );
+            applyCurtainWithMeshRetry(client, activeSessionId, curtainConfig, curtainDeadline);
             if (gen != connectionGeneration) {
                 return;
             }
@@ -436,6 +786,8 @@ public final class HachimiTunnelService extends Service {
         String token = currentAccessToken;
 
         controlClient = null;
+        discoveryOnly = false;
+        activeDiscoverySignature = "";
 
         if (client != null && sid != null && !sid.isEmpty()) {
             try {
@@ -450,6 +802,14 @@ public final class HachimiTunnelService extends Service {
         }
 
         bestEffortDeleteSignalingSession(sigUrl, token, sid);
+    }
+
+    private static void clearPendingDiscoveryError() {
+        synchronized (discoveryLock) {
+            discoveryStarting = false;
+            discoveryLastError = "";
+            discoveryLock.notifyAll();
+        }
     }
 
     private static List<String> parseBackupPeerUris(String raw) {
@@ -560,6 +920,7 @@ public final class HachimiTunnelService extends Service {
     public void onDestroy() {
         super.onDestroy();
         teardownActiveSessionOnly();
+        clearPendingDiscoveryError();
         executor.shutdownNow();
         if (activeInstance == this) {
             activeInstance = null;

@@ -4,14 +4,26 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
 
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
+
+import java.lang.reflect.Type;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
- * Persistent configuration store for Hachimi signaling and privacy curtain preferences.
+ * Persistent configuration store for Hachimi zero-server private room,
+ * recent hosts, optional signaling, and privacy curtain preferences.
  */
 public final class HachimiPrefs {
     private static final String PREF_NAME = "hachimi_prefs";
 
+    private static final String KEY_ROOM_NAME = "room_name";
+    private static final String KEY_ROOM_SECRET = "room_secret";
+    private static final String KEY_RECENT_HOSTS = "recent_hosts";
+    private static final String KEY_SIGNALING_ENABLED = "signaling_enabled";
     private static final String KEY_SIGNALING_URL = "signaling_url";
     private static final String KEY_USER_ID = "user_id";
     private static final String KEY_USERNAME = "username";
@@ -22,14 +34,159 @@ public final class HachimiPrefs {
     private static final String KEY_WALLPAPER_PATH = "wallpaper_path";
     private static final String KEY_CUSTOM_BACKUP_PEERS = "custom_backup_peers";
 
+    private static final int MAX_RECENT_HOSTS = 20;
+
     private final SharedPreferences prefs;
+    private final Gson gson = new Gson();
+    private final SecureRandom secureRandom = new SecureRandom();
 
     public HachimiPrefs(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
     }
 
+    public synchronized String getRoomName() {
+        ensureRoomInitialized();
+        return prefs.getString(KEY_ROOM_NAME, "").trim();
+    }
+
+    public synchronized String getRoomSecret() {
+        ensureRoomInitialized();
+        return prefs.getString(KEY_ROOM_SECRET, "").trim();
+    }
+
+    public synchronized void setRoomCredentials(String name, String secret) {
+        String cleanName = name == null ? "" : name.trim();
+        String cleanSecret = secret == null ? "" : secret.trim();
+        if (cleanName.isEmpty() || cleanSecret.length() < 6) {
+            throw new IllegalArgumentException("房间名不能为空且密钥长度至少 6 位");
+        }
+        prefs.edit()
+                .putString(KEY_ROOM_NAME, cleanName)
+                .putString(KEY_ROOM_SECRET, cleanSecret)
+                .apply();
+    }
+
+    public synchronized HachimiModels.RoomInvite regenerateRoom() {
+        String newName = "hc-" + randomHex(4);
+        String newSecret = randomHex(12);
+        prefs.edit()
+                .putString(KEY_ROOM_NAME, newName)
+                .putString(KEY_ROOM_SECRET, newSecret)
+                .apply();
+        return new HachimiModels.RoomInvite(newName, newSecret, "");
+    }
+
+    public String getLocalRoomVirtualIp() {
+        return HachimiModels.deriveRoomVirtualIp(getDeviceId());
+    }
+
+    public synchronized List<HachimiModels.CachedRoomHost> getRecentHosts() {
+        String json = prefs.getString(KEY_RECENT_HOSTS, "");
+        if (json == null || json.trim().isEmpty()) {
+            return new ArrayList<>();
+        }
+        try {
+            Type listType = new TypeToken<List<HachimiModels.CachedRoomHost>>() {}.getType();
+            List<HachimiModels.CachedRoomHost> parsed = gson.fromJson(json, listType);
+            if (parsed == null) {
+                return new ArrayList<>();
+            }
+            List<HachimiModels.CachedRoomHost> clean = new ArrayList<>();
+            for (HachimiModels.CachedRoomHost host : parsed) {
+                if (host != null && host.virtualIp != null && !host.virtualIp.trim().isEmpty()) {
+                    clean.add(host);
+                }
+            }
+            return clean;
+        } catch (Exception ignored) {
+            return new ArrayList<>();
+        }
+    }
+
+    public synchronized void saveRecentHost(String hostname, String virtualIp) {
+        String cleanIp = HachimiModels.stripCidr(virtualIp);
+        if (cleanIp.isEmpty()) {
+            return;
+        }
+        String cleanName = hostname == null ? "" : hostname.trim();
+        if (cleanName.isEmpty()) {
+            cleanName = cleanIp;
+        }
+
+        List<HachimiModels.CachedRoomHost> current = getRecentHosts();
+        List<HachimiModels.CachedRoomHost> updated = new ArrayList<>();
+        updated.add(new HachimiModels.CachedRoomHost(
+                cleanName,
+                cleanIp,
+                System.currentTimeMillis() / 1000L
+        ));
+        for (HachimiModels.CachedRoomHost item : current) {
+            if (!cleanIp.equals(HachimiModels.stripCidr(item.virtualIp))) {
+                updated.add(item);
+                if (updated.size() >= MAX_RECENT_HOSTS) {
+                    break;
+                }
+            }
+        }
+        prefs.edit().putString(KEY_RECENT_HOSTS, gson.toJson(updated)).apply();
+    }
+
+    public synchronized void removeRecentHost(String virtualIp) {
+        String cleanIp = HachimiModels.stripCidr(virtualIp);
+        if (cleanIp.isEmpty()) {
+            return;
+        }
+        List<HachimiModels.CachedRoomHost> current = getRecentHosts();
+        List<HachimiModels.CachedRoomHost> updated = new ArrayList<>();
+        for (HachimiModels.CachedRoomHost item : current) {
+            if (!cleanIp.equals(HachimiModels.stripCidr(item.virtualIp))) {
+                updated.add(item);
+            }
+        }
+        prefs.edit().putString(KEY_RECENT_HOSTS, gson.toJson(updated)).apply();
+    }
+
+    public boolean isSignalingEnabled() {
+        return prefs.getBoolean(KEY_SIGNALING_ENABLED, false);
+    }
+
+    public void setSignalingEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_SIGNALING_ENABLED, enabled).apply();
+    }
+
     public String getSignalingUrl() {
         return prefs.getString(KEY_SIGNALING_URL, "").trim();
+    }
+
+    private void ensureRoomInitialized() {
+        String name = prefs.getString(KEY_ROOM_NAME, "");
+        String secret = prefs.getString(KEY_ROOM_SECRET, "");
+        boolean needName = name == null || name.trim().isEmpty();
+        boolean needSecret = secret == null || secret.trim().isEmpty();
+        if (needName || needSecret) {
+            SharedPreferences.Editor editor = prefs.edit();
+            if (needName) {
+                editor.putString(KEY_ROOM_NAME, "hc-" + randomHex(4));
+            }
+            if (needSecret) {
+                editor.putString(KEY_ROOM_SECRET, randomHex(12));
+            }
+            editor.apply();
+        }
+    }
+
+    private String randomHex(int byteCount) {
+        byte[] bytes = new byte[byteCount];
+        secureRandom.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(byteCount * 2);
+        for (byte b : bytes) {
+            int v = b & 0xFF;
+            if (v < 16) {
+                sb.append('0');
+            }
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
     }
 
     public void setSignalingUrl(String url) {

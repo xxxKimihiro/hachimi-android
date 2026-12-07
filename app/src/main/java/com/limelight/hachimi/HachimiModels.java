@@ -2,7 +2,11 @@ package com.limelight.hachimi;
 
 import com.google.gson.annotations.SerializedName;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Pure Java DTOs aligned strictly with hachimi-protocol.
@@ -16,6 +20,234 @@ public final class HachimiModels {
     public static final int DEFAULT_HOST_CONTROL_PORT = 48100;
     public static final int DEFAULT_SUNSHINE_BASE_PORT = 47989;
     public static final int DEFAULT_EASYTIER_RPC_PORT = 15888;
+
+    /**
+     * Derive a deterministic 64-hex-char host control token from (roomName, roomSecret).
+     * Byte-identical to Rust `hachimi_protocol::derive_room_control_token`:
+     * SHA-256("hachimi-room-v1:" + roomName.trim() + ":" + roomSecret.trim()).
+     */
+    public static String deriveRoomControlToken(String roomName, String roomSecret) {
+        String name = roomName == null ? "" : roomName.trim();
+        String secret = roomSecret == null ? "" : roomSecret.trim();
+        String input = "hachimi-room-v1:" + name + ":" + secret;
+        return sha256Hex(input);
+    }
+
+    /**
+     * Derive a deterministic private virtual IP in 10.144.<1..250>.<2..254> from deviceId.
+     * Byte-identical to Rust `hachimi_protocol::derive_room_virtual_ip`:
+     * SHA-256("hachimi-vip-v1:" + deviceId.trim()) first two unsigned bytes.
+     */
+    public static String deriveRoomVirtualIp(String deviceId) {
+        String id = deviceId == null ? "" : deviceId.trim();
+        byte[] digest = sha256Bytes("hachimi-vip-v1:" + id);
+        int b0 = digest[0] & 0xFF;
+        int b1 = digest[1] & 0xFF;
+        int octet3 = (b0 % 250) + 1;
+        int octet4 = (b1 % 253) + 2;
+        return "10.144." + octet3 + "." + octet4;
+    }
+
+    /**
+     * Encode a shareable room invite string: `hachimi://<room_name>:<room_secret>`.
+     */
+    public static String encodeRoomInvite(String roomName, String roomSecret) {
+        return encodeRoomInvite(roomName, roomSecret, null);
+    }
+
+    /**
+     * Encode a shareable room invite string, optionally with `#<target_virtual_ip>`.
+     */
+    public static String encodeRoomInvite(String roomName, String roomSecret, String targetVirtualIp) {
+        String name = roomName == null ? "" : roomName.trim();
+        String secret = roomSecret == null ? "" : roomSecret.trim();
+        String base = "hachimi://" + name + ":" + secret;
+        String target = targetVirtualIp == null ? "" : stripCidr(targetVirtualIp);
+        if (!target.isEmpty()) {
+            return base + "#" + target;
+        }
+        return base;
+    }
+
+    /**
+     * Parse a shareable room invite string:
+     * - `hachimi://<room_name>:<room_secret>`
+     * - `hachimi://<room_name>:<room_secret>#<target_virtual_ip>`
+     * - `<room_name>:<room_secret>` (with optional `#<target_virtual_ip>`)
+     */
+    public static RoomInvite parseRoomInvite(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new IllegalArgumentException("房间口令不能为空");
+        }
+        String trimmed = raw.trim();
+        String body = trimmed;
+        if (body.toLowerCase(Locale.ROOT).startsWith("hachimi://")) {
+            body = body.substring("hachimi://".length());
+        }
+
+        String targetVirtualIp = "";
+        int hashIdx = body.indexOf('#');
+        if (hashIdx >= 0) {
+            targetVirtualIp = stripCidr(body.substring(hashIdx + 1));
+            while (targetVirtualIp.endsWith("/")) {
+                targetVirtualIp = targetVirtualIp.substring(0, targetVirtualIp.length() - 1).trim();
+            }
+            if (!targetVirtualIp.isEmpty() && !isValidIpv4(targetVirtualIp)) {
+                throw new IllegalArgumentException("口令中的目标虚拟 IP 格式无效: " + targetVirtualIp);
+            }
+            body = body.substring(0, hashIdx);
+        }
+
+        int queryIdx = body.indexOf('?');
+        if (queryIdx >= 0) {
+            body = body.substring(0, queryIdx);
+        }
+        while (body.startsWith("/")) {
+            body = body.substring(1);
+        }
+        while (body.endsWith("/")) {
+            body = body.substring(0, body.length() - 1);
+        }
+
+        int colonIdx = body.indexOf(':');
+        if (colonIdx < 0) {
+            throw new IllegalArgumentException("房间口令格式无效，应为 hachimi://<房间名>:<密钥>");
+        }
+        String name = body.substring(0, colonIdx).trim();
+        String secret = body.substring(colonIdx + 1).trim();
+        if (name.isEmpty() || secret.length() < 6) {
+            throw new IllegalArgumentException("房间名不能为空且密钥长度至少 6 位");
+        }
+        if (containsWhitespace(name) || containsWhitespace(secret)) {
+            throw new IllegalArgumentException("房间名和密钥不能包含空白字符");
+        }
+        return new RoomInvite(name, secret, targetVirtualIp);
+    }
+
+    public static String stripCidr(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        int slashIdx = raw.indexOf('/');
+        String ip = slashIdx >= 0 ? raw.substring(0, slashIdx) : raw;
+        return ip.trim();
+    }
+
+    private static boolean containsWhitespace(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isWhitespace(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidIpv4(String ip) {
+        String[] parts = ip.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < part.length(); i++) {
+                if (!Character.isDigit(part.charAt(i))) {
+                    return false;
+                }
+            }
+            int val = Integer.parseInt(part);
+            if (val < 0 || val > 255) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] sha256Bytes(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return md.digest(input.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static String sha256Hex(String input) {
+        byte[] digest = sha256Bytes(input);
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            int v = b & 0xFF;
+            if (v < 16) {
+                sb.append('0');
+            }
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
+    }
+
+    public static final class RoomInvite {
+        public final String roomName;
+        public final String roomSecret;
+        public final String targetVirtualIp;
+
+        public RoomInvite(String roomName, String roomSecret, String targetVirtualIp) {
+            this.roomName = roomName;
+            this.roomSecret = roomSecret;
+            this.targetVirtualIp = targetVirtualIp == null ? "" : targetVirtualIp;
+        }
+
+        public boolean hasTargetVirtualIp() {
+            return !targetVirtualIp.isEmpty();
+        }
+    }
+
+    public static final class RoomPeerInfo {
+        public static final String TUNNEL_P2P_UDP = "p2p_udp";
+        public static final String TUNNEL_RELAY_TCP = "relay_tcp";
+        public static final String TUNNEL_CONNECTING = "connecting";
+
+        @SerializedName("hostname")
+        public String hostname;
+
+        @SerializedName("virtual_ip")
+        public String virtualIp;
+
+        @SerializedName("online")
+        public boolean online;
+
+        @SerializedName("tunnel")
+        public String tunnel;
+
+        @SerializedName("rtt_ms")
+        public Float rttMs;
+
+        @SerializedName("packet_loss_pct")
+        public Float packetLossPct;
+
+        @SerializedName("last_seen_unix")
+        public long lastSeenUnix;
+    }
+
+    public static final class CachedRoomHost {
+        @SerializedName("hostname")
+        public String hostname;
+
+        @SerializedName("virtual_ip")
+        public String virtualIp;
+
+        @SerializedName("last_seen_unix")
+        public long lastSeenUnix;
+
+        public CachedRoomHost() {
+        }
+
+        public CachedRoomHost(String hostname, String virtualIp, long lastSeenUnix) {
+            this.hostname = hostname;
+            this.virtualIp = virtualIp;
+            this.lastSeenUnix = lastSeenUnix;
+        }
+    }
 
     public static final class SunshinePortBlock {
         public final int basePort;

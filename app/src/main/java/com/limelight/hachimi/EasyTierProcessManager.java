@@ -3,11 +3,18 @@ package com.limelight.hachimi;
 import android.content.Context;
 import android.os.Build;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.limelight.LimeLog;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -20,19 +27,29 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Manages the embedded EasyTier process (`libeasytier_core.so`) in `--no-tun` mode
- * without any VpnService dependency or Android TUN permission conflicts.
+ * Manages the embedded EasyTier processes (`libeasytier_core.so` & `libeasytier_cli.so`)
+ * in `--no-tun` mode without any VpnService dependency or Android TUN permission conflicts.
  */
 public final class EasyTierProcessManager {
     private static final long CONTROL_POLL_INTERVAL_MS = 200L;
     private static final long HEARTBEAT_INTERVAL_MS = 5000L;
+    private static final long CLI_QUERY_TIMEOUT_MS = 5000L;
     private static final int MAX_LOG_LINES = 40;
+
+    private static final List<String> DEFAULT_PUBLIC_RELAYS = Arrays.asList(
+            "tcp://1.117.47.174:11010",
+            "tcp://1.117.221.112:11010",
+            "tcp://1.13.173.155:11010"
+    );
 
     private static final List<String> DEFAULT_DOMESTIC_STUN_SERVERS = Arrays.asList(
             "111.206.174.2:3478",
@@ -60,7 +77,8 @@ public final class EasyTierProcessManager {
     private Thread logThread;
     private Thread heartbeatThread;
     private volatile boolean stopping;
-    private LocalPorts allocatedPorts;
+    private volatile LocalPorts allocatedPorts;
+    private volatile String currentLocalVirtualIp = "";
 
     public EasyTierProcessManager(Context context) {
         this.binaryPath = new File(context.getApplicationInfo().nativeLibraryDir, "libeasytier_core.so").getAbsolutePath();
@@ -68,6 +86,109 @@ public final class EasyTierProcessManager {
 
     public LocalPorts getAllocatedPorts() {
         return allocatedPorts;
+    }
+
+    /**
+     * Zero-server room discovery mode: joins the private EasyTier room in `--no-tun` mode
+     * without attaching any `--port-forward`, purely for discovering online PC peers.
+     */
+    public synchronized int startRoomDiscovery(
+            Context context,
+            String roomName,
+            String roomSecret,
+            String localVirtualIp,
+            String hostname,
+            List<String> extraBackupPeers
+    ) throws IOException {
+        validateRoomCredentials(roomName, roomSecret, localVirtualIp);
+        List<String> validatedExtraPeers = validateExtraPeerUris(extraBackupPeers);
+
+        stop();
+        stopping = false;
+
+        String corePath = resolveCoreBinaryPath(context);
+        ensureExecutable(corePath);
+
+        int rpcPort = findAvailableTcpPort(HachimiModels.DEFAULT_EASYTIER_RPC_PORT, -1, null);
+        LocalPorts ports = new LocalPorts(null, 0, rpcPort);
+        String cleanLocalIp = HachimiModels.stripCidr(localVirtualIp);
+
+        List<String> args = buildRoomArgs(
+                corePath,
+                roomName.trim(),
+                roomSecret.trim(),
+                cleanLocalIp,
+                hostname,
+                rpcPort,
+                DEFAULT_PUBLIC_RELAYS,
+                validatedExtraPeers,
+                null,
+                null,
+                null,
+                0
+        );
+
+        LimeLog.info("Hachimi EasyTier starting room discovery (--no-tun): vip="
+                + cleanLocalIp + "/16, rpcPort=" + rpcPort);
+
+        spawnCoreProcess(args, ports, cleanLocalIp);
+        return rpcPort;
+    }
+
+    /**
+     * Zero-server room connect mode: joins the private EasyTier room in `--no-tun` mode
+     * with full Sunshine TCP/UDP port forwarding + HostControl port forwarding to `targetVirtualIp`.
+     */
+    public synchronized LocalPorts startRoomConnect(
+            Context context,
+            String roomName,
+            String roomSecret,
+            String localVirtualIp,
+            String targetVirtualIp,
+            String hostname,
+            List<String> extraBackupPeers
+    ) throws IOException {
+        validateRoomCredentials(roomName, roomSecret, localVirtualIp);
+        String cleanTargetIp = HachimiModels.stripCidr(targetVirtualIp);
+        if (cleanTargetIp.isEmpty()) {
+            throw new IOException("目标主机虚拟 IP 不能为空");
+        }
+        List<String> validatedExtraPeers = validateExtraPeerUris(extraBackupPeers);
+
+        stop();
+        stopping = false;
+
+        String corePath = resolveCoreBinaryPath(context);
+        ensureExecutable(corePath);
+
+        LocalPorts ports = allocateLocalPorts(HachimiModels.DEFAULT_SUNSHINE_BASE_PORT);
+        HachimiModels.SunshinePortBlock remotePorts =
+                new HachimiModels.SunshinePortBlock(HachimiModels.DEFAULT_SUNSHINE_BASE_PORT);
+        String cleanLocalIp = HachimiModels.stripCidr(localVirtualIp);
+
+        List<String> args = buildRoomArgs(
+                corePath,
+                roomName.trim(),
+                roomSecret.trim(),
+                cleanLocalIp,
+                hostname,
+                ports.rpcPort,
+                DEFAULT_PUBLIC_RELAYS,
+                validatedExtraPeers,
+                ports,
+                remotePorts,
+                cleanTargetIp,
+                HachimiModels.DEFAULT_HOST_CONTROL_PORT
+        );
+
+        LimeLog.info("Hachimi EasyTier starting room connect (--no-tun): vip="
+                + cleanLocalIp + "/16, target=" + cleanTargetIp
+                + ", localBase=" + ports.sunshinePorts.basePort
+                + ", controlPort=" + ports.localControlPort
+                + ", rpcPort=" + ports.rpcPort);
+
+        spawnCoreProcess(args, ports, cleanLocalIp);
+        return ports;
     }
 
     public synchronized LocalPorts start(
@@ -89,20 +210,14 @@ public final class EasyTierProcessManager {
         stop();
         stopping = false;
 
-        File binary = new File(binaryPath);
-        if (!binary.exists()) {
-            throw new IOException("Embedded EasyTier binary not found at: " + binaryPath);
-        }
-        if (!binary.canExecute()) {
-            // Usually nativeLibraryDir binaries are already executable when extractNativeLibs=true
-            binary.setExecutable(true, true);
-        }
-
+        ensureExecutable(binaryPath);
         validateGrant(grant, hostControlPort);
 
         LocalPorts ports = allocateLocalPorts(HachimiModels.DEFAULT_SUNSHINE_BASE_PORT);
         HachimiModels.SunshinePortBlock remotePorts =
                 new HachimiModels.SunshinePortBlock(HachimiModels.DEFAULT_SUNSHINE_BASE_PORT);
+        String cleanLocalIp = HachimiModels.stripCidr(grant.controllerVirtualIp);
+
         List<String> args = buildArgs(
                 binaryPath,
                 hostname,
@@ -118,6 +233,11 @@ public final class EasyTierProcessManager {
                 + ", controlPort=" + ports.localControlPort
                 + ", rpcPort=" + ports.rpcPort);
 
+        spawnCoreProcess(args, ports, cleanLocalIp);
+        return ports;
+    }
+
+    private void spawnCoreProcess(List<String> args, LocalPorts ports, String localVirtualIp) throws IOException {
         ProcessBuilder pb = new ProcessBuilder(args);
         pb.redirectErrorStream(true);
         synchronized (recentLogs) {
@@ -125,22 +245,32 @@ public final class EasyTierProcessManager {
         }
         process = pb.start();
         allocatedPorts = ports;
+        currentLocalVirtualIp = localVirtualIp == null ? "" : localVirtualIp;
 
         final Process spawned = process;
         logThread = new Thread(() -> drainLogs(spawned), "Hachimi-EasyTierLog");
         logThread.setDaemon(true);
         logThread.start();
+    }
 
-        return ports;
+    public void waitForRpcPort(long timeoutMs) throws IOException, InterruptedException {
+        LocalPorts ports = this.allocatedPorts;
+        if (ports == null || ports.rpcPort <= 0) {
+            throw new IllegalStateException("EasyTier has not been started");
+        }
+        waitForLocalTcpPort(ports.rpcPort, timeoutMs, "RPC portal");
     }
 
     public void waitForControlPort(long timeoutMs) throws IOException, InterruptedException {
         LocalPorts ports = this.allocatedPorts;
-        if (ports == null) {
-            throw new IllegalStateException("EasyTier has not been started");
+        if (ports == null || ports.localControlPort <= 0) {
+            throw new IllegalStateException("EasyTier control port has not been allocated");
         }
+        waitForLocalTcpPort(ports.localControlPort, timeoutMs, "local control port");
+    }
+
+    private void waitForLocalTcpPort(int port, long timeoutMs, String label) throws IOException, InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
-        int controlPort = ports.localControlPort;
 
         while (true) {
             Process proc = this.process;
@@ -150,18 +280,274 @@ public final class EasyTierProcessManager {
             }
 
             try (Socket probe = new Socket()) {
-                probe.connect(new InetSocketAddress("127.0.0.1", controlPort), 500);
+                probe.connect(new InetSocketAddress("127.0.0.1", port), 500);
                 return;
             } catch (IOException ignored) {
                 // Keep polling until timeout
             }
 
             if (System.currentTimeMillis() >= deadline) {
-                throw new IOException("Timed out waiting for local control port 127.0.0.1:"
-                        + controlPort + " (" + getRecentLogsSummary() + ")");
+                throw new IOException("Timed out waiting for " + label + " 127.0.0.1:"
+                        + port + " (" + getRecentLogsSummary() + ")");
             }
             Thread.sleep(CONTROL_POLL_INTERVAL_MS);
         }
+    }
+
+    /**
+     * Queries `nativeLibraryDir/libeasytier_cli.so -p 127.0.0.1:<rpcPort> -o json peer`,
+     * filters out Local, empty ipv4, and PublicServer* entries, and returns discovered room peers.
+     */
+    public List<HachimiModels.RoomPeerInfo> queryRoomPeers(Context context) throws IOException {
+        Process coreProc = this.process;
+        LocalPorts ports = this.allocatedPorts;
+        if (coreProc == null || !isProcessAlive(coreProc) || ports == null || ports.rpcPort <= 0) {
+            throw new IOException("EasyTier 未在运行，无法查询房间内节点");
+        }
+
+        String cliPath = new File(context.getApplicationInfo().nativeLibraryDir, "libeasytier_cli.so")
+                .getAbsolutePath();
+        ensureExecutable(cliPath);
+
+        ProcessBuilder pb = new ProcessBuilder(
+                cliPath,
+                "-p", "127.0.0.1:" + ports.rpcPort,
+                "-o", "json",
+                "peer"
+        );
+        pb.redirectErrorStream(false);
+
+        final Process cliProc = pb.start();
+        final AtomicBoolean timedOut = new AtomicBoolean(false);
+        Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(CLI_QUERY_TIMEOUT_MS);
+                if (isProcessAlive(cliProc)) {
+                    timedOut.set(true);
+                    destroyProcessCompat(cliProc);
+                }
+            } catch (InterruptedException ignored) {
+            }
+        }, "Hachimi-CliWatchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+
+        ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+        Thread stderrReader = new Thread(() -> copyStreamQuietly(cliProc.getErrorStream(), stderrBuf), "Hachimi-CliStderr");
+        stderrReader.setDaemon(true);
+        stderrReader.start();
+
+        ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
+        copyStreamQuietly(cliProc.getInputStream(), stdoutBuf);
+
+        int exitCode;
+        try {
+            exitCode = cliProc.waitFor();
+            stderrReader.join(500L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            destroyProcessCompat(cliProc);
+            throw new IOException("查询房间节点被中断", e);
+        } finally {
+            watchdog.interrupt();
+        }
+
+        if (timedOut.get()) {
+            throw new IOException("easytier-cli 查询超时（5s）");
+        }
+
+        String stdout = new String(stdoutBuf.toByteArray(), StandardCharsets.UTF_8).trim();
+        String stderr = new String(stderrBuf.toByteArray(), StandardCharsets.UTF_8).trim();
+        if (exitCode != 0) {
+            String detail = !stderr.isEmpty() ? stderr : stdout;
+            throw new IOException("easytier-cli 退出异常 (code=" + exitCode + "): " + detail);
+        }
+        if (stdout.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        return parseRoomPeersJson(stdout, currentLocalVirtualIp);
+    }
+
+    static List<HachimiModels.RoomPeerInfo> parseRoomPeersJson(String json, String selfVirtualIp) throws IOException {
+        JsonElement root;
+        try {
+            root = JsonParser.parseString(json);
+        } catch (Exception e) {
+            throw new IOException("解析 easytier-cli JSON 失败: " + e.getMessage(), e);
+        }
+
+        JsonArray peersArray = null;
+        if (root.isJsonArray()) {
+            peersArray = root.getAsJsonArray();
+        } else if (root.isJsonObject()) {
+            JsonObject obj = root.getAsJsonObject();
+            JsonElement peersEl = obj.get("peers");
+            if (peersEl != null && peersEl.isJsonArray()) {
+                peersArray = peersEl.getAsJsonArray();
+            }
+        }
+        if (peersArray == null) {
+            throw new IOException("easytier-cli 返回的 JSON 结构不符合预期");
+        }
+
+        String cleanSelfIp = HachimiModels.stripCidr(selfVirtualIp);
+        long nowUnix = System.currentTimeMillis() / 1000L;
+        Map<String, HachimiModels.RoomPeerInfo> deduped = new LinkedHashMap<>();
+
+        for (JsonElement item : peersArray) {
+            if (!item.isJsonObject()) {
+                continue;
+            }
+            JsonObject peer = item.getAsJsonObject();
+
+            String cost = firstLowerString(peer, "cost", "route_cost");
+            if ("local".equals(cost)) {
+                continue;
+            }
+
+            String rawIp = firstString(peer, "ipv4", "ip", "cidr", "virtual_ip");
+            String virtualIp = HachimiModels.stripCidr(rawIp);
+            if (virtualIp.isEmpty() || "-".equals(virtualIp) || "n/a".equalsIgnoreCase(virtualIp)) {
+                continue;
+            }
+            if (!cleanSelfIp.isEmpty() && cleanSelfIp.equals(virtualIp)) {
+                continue;
+            }
+
+            String hostname = firstString(peer, "hostname", "name", "peer_name").trim();
+            if (hostname.toLowerCase(Locale.ROOT).startsWith("publicserver")) {
+                continue;
+            }
+            if (hostname.isEmpty() || "-".equals(hostname)) {
+                hostname = virtualIp;
+            }
+
+            String proto = firstLowerString(peer, "tunnel_proto", "tunnel", "conn_type");
+            String tunnel = classifyTunnel(cost, proto);
+            Float rttMs = extractRttMs(peer);
+            Float lossPct = extractLossPct(peer);
+
+            HachimiModels.RoomPeerInfo info = new HachimiModels.RoomPeerInfo();
+            info.hostname = hostname;
+            info.virtualIp = virtualIp;
+            info.online = true;
+            info.tunnel = tunnel;
+            info.rttMs = rttMs;
+            info.packetLossPct = lossPct;
+            info.lastSeenUnix = nowUnix;
+
+            if (!deduped.containsKey(virtualIp)) {
+                deduped.put(virtualIp, info);
+            }
+        }
+
+        return new ArrayList<>(deduped.values());
+    }
+
+    private static String classifyTunnel(String cost, String proto) {
+        if (cost.contains("relay")
+                || "tcp".equals(proto)
+                || "ws".equals(proto)
+                || "wss".equals(proto)
+                || proto.contains("tcp")
+                || proto.contains("ws")) {
+            return HachimiModels.RoomPeerInfo.TUNNEL_RELAY_TCP;
+        }
+        if ("p2p".equals(cost)
+                || "1".equals(cost)
+                || "udp".equals(proto)
+                || "quic".equals(proto)
+                || "wg".equals(proto)
+                || proto.contains("udp")
+                || proto.contains("quic")) {
+            return HachimiModels.RoomPeerInfo.TUNNEL_P2P_UDP;
+        }
+        return HachimiModels.RoomPeerInfo.TUNNEL_CONNECTING;
+    }
+
+    private static Float extractRttMs(JsonObject peer) {
+        for (String key : new String[]{"lat_ms", "latency_ms", "rtt_ms", "latency"}) {
+            if (peer.has(key)) {
+                Float parsed = parseFloatWithSuffix(peer.get(key), "ms");
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+        }
+        if (peer.has("lat_us")) {
+            Float us = parseFloatWithSuffix(peer.get("lat_us"), "us");
+            if (us != null) {
+                return us / 1000.0f;
+            }
+        }
+        return null;
+    }
+
+    private static Float extractLossPct(JsonObject peer) {
+        for (String key : new String[]{"loss_rate", "packet_loss_pct", "loss", "packet_loss"}) {
+            if (peer.has(key)) {
+                Float parsed = parseFloatWithSuffix(peer.get(key), "%");
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Float parseFloatWithSuffix(JsonElement el, String suffix) {
+        if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) {
+            return null;
+        }
+        JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (prim.isNumber()) {
+            float v = prim.getAsFloat();
+            return (!Float.isNaN(v) && !Float.isInfinite(v) && v >= 0f) ? v : null;
+        }
+        if (prim.isString()) {
+            String trimmed = prim.getAsString().trim();
+            if (trimmed.isEmpty() || "-".equals(trimmed) || "n/a".equalsIgnoreCase(trimmed)) {
+                return null;
+            }
+            String lower = trimmed.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(suffix)) {
+                lower = lower.substring(0, lower.length() - suffix.length()).trim();
+            }
+            try {
+                float parsed = Float.parseFloat(lower);
+                return (!Float.isNaN(parsed) && !Float.isInfinite(parsed) && parsed >= 0f) ? parsed : null;
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static String firstString(JsonObject obj, String... keys) {
+        for (String key : keys) {
+            if (!obj.has(key)) {
+                continue;
+            }
+            JsonElement el = obj.get(key);
+            if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) {
+                continue;
+            }
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isString()) {
+                String s = prim.getAsString();
+                if (!s.trim().isEmpty()) {
+                    return s;
+                }
+            } else if (prim.isNumber()) {
+                return prim.getAsString();
+            }
+        }
+        return "";
+    }
+
+    private static String firstLowerString(JsonObject obj, String... keys) {
+        return firstString(obj, keys).trim().toLowerCase(Locale.ROOT);
     }
 
     public synchronized void startHeartbeat(final HostControlClient controlClient, final String sessionId) {
@@ -203,15 +589,9 @@ public final class EasyTierProcessManager {
         Process proc = process;
         process = null;
         allocatedPorts = null;
+        currentLocalVirtualIp = "";
         if (proc != null) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    proc.destroyForcibly();
-                } else {
-                    proc.destroy();
-                }
-            } catch (Exception ignored) {
-            }
+            destroyProcessCompat(proc);
         }
 
         Thread lt = logThread;
@@ -224,6 +604,45 @@ public final class EasyTierProcessManager {
     public boolean isRunning() {
         Process proc = process;
         return proc != null && isProcessAlive(proc);
+    }
+
+    private String resolveCoreBinaryPath(Context context) {
+        if (context != null) {
+            return new File(context.getApplicationInfo().nativeLibraryDir, "libeasytier_core.so").getAbsolutePath();
+        }
+        return binaryPath;
+    }
+
+    private static void ensureExecutable(String path) throws IOException {
+        File binary = new File(path);
+        if (!binary.exists()) {
+            throw new IOException("Embedded EasyTier binary not found at: " + path);
+        }
+        if (!binary.canExecute()) {
+            binary.setExecutable(true, true);
+        }
+    }
+
+    private static void destroyProcessCompat(Process proc) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                proc.destroyForcibly();
+            } else {
+                proc.destroy();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void copyStreamQuietly(InputStream in, ByteArrayOutputStream out) {
+        byte[] buf = new byte[4096];
+        try {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        } catch (IOException ignored) {
+        }
     }
 
     private void drainLogs(Process proc) {
@@ -272,6 +691,15 @@ public final class EasyTierProcessManager {
             return false;
         } catch (IllegalThreadStateException e) {
             return true;
+        }
+    }
+
+    private static void validateRoomCredentials(String roomName, String roomSecret, String localVirtualIp) throws IOException {
+        if (isEmpty(roomName) || isEmpty(roomSecret)) {
+            throw new IOException("房间名和房间密钥不能为空");
+        }
+        if (isEmpty(HachimiModels.stripCidr(localVirtualIp))) {
+            throw new IOException("本机虚拟 IP 不能为空");
         }
     }
 
@@ -366,6 +794,68 @@ public final class EasyTierProcessManager {
         return validated;
     }
 
+    private static List<String> buildRoomArgs(
+            String binaryPath,
+            String roomName,
+            String roomSecret,
+            String localVirtualIp,
+            String hostname,
+            int rpcPort,
+            List<String> defaultRelays,
+            List<String> validatedExtraPeers,
+            LocalPorts localPorts,
+            HachimiModels.SunshinePortBlock remotePorts,
+            String targetVirtualIp,
+            int hostControlPort
+    ) {
+        List<String> args = new ArrayList<>();
+        args.add(binaryPath);
+        args.add("--network-name");
+        args.add(roomName);
+        args.add("--network-secret");
+        args.add(roomSecret);
+        args.add("--hostname");
+        args.add(isEmpty(hostname) ? "hachimi-android" : hostname.trim());
+        args.add("--ipv4");
+        args.add(localVirtualIp + "/16");
+        args.add("--no-tun");
+        args.add("--disable-upnp");
+        // Mobile IPv6 direct connection enabled: deliberately omit --disable-ipv6
+        args.add("--multi-thread");
+        args.add("--rpc-portal");
+        args.add("127.0.0.1:" + rpcPort);
+        args.add("-l");
+        args.add("udp://[::]:11010");
+        args.add("-l");
+        args.add("udp://0.0.0.0:11010");
+        args.add("-l");
+        args.add("tcp://0.0.0.0:11010");
+
+        Set<String> seenRelays = new LinkedHashSet<>();
+        for (String relayUri : defaultRelays) {
+            String trimmed = relayUri.trim();
+            if (seenRelays.add(trimmed)) {
+                args.add("-p");
+                args.add(trimmed);
+            }
+        }
+        for (String extraUri : validatedExtraPeers) {
+            if (seenRelays.add(extraUri)) {
+                args.add("-p");
+                args.add(extraUri);
+            }
+        }
+
+        if (localPorts != null && remotePorts != null && !isEmpty(targetVirtualIp) && hostControlPort > 0) {
+            appendPortForwards(args, localPorts, remotePorts, targetVirtualIp, hostControlPort);
+        }
+
+        args.add("--stun-servers");
+        args.addAll(DEFAULT_DOMESTIC_STUN_SERVERS);
+
+        return args;
+    }
+
     private static List<String> buildArgs(
             String binaryPath,
             String hostname,
@@ -386,7 +876,7 @@ public final class EasyTierProcessManager {
         args.add("--hostname");
         args.add(isEmpty(hostname) ? "hachimi-android" : hostname.trim());
         args.add("--ipv4");
-        args.add(grant.controllerVirtualIp.trim() + "/24");
+        args.add(HachimiModels.stripCidr(grant.controllerVirtualIp) + "/16");
         args.add("--no-tun");
         args.add("--disable-upnp");
         // Mobile IPv6 direct connection enabled: deliberately omit --disable-ipv6
@@ -415,23 +905,13 @@ public final class EasyTierProcessManager {
             }
         }
 
-        int[] localTcp = localPorts.sunshinePorts.streamTcpPorts();
-        int[] remoteTcp = remotePorts.streamTcpPorts();
-        for (int i = 0; i < localTcp.length; i++) {
-            args.add("--port-forward");
-            args.add("tcp://127.0.0.1:" + localTcp[i] + "/" + grant.hostVirtualIp.trim() + ":" + remoteTcp[i]);
-        }
-
-        int[] localUdp = localPorts.sunshinePorts.streamUdpPorts();
-        int[] remoteUdp = remotePorts.streamUdpPorts();
-        for (int i = 0; i < localUdp.length; i++) {
-            args.add("--port-forward");
-            args.add("udp://127.0.0.1:" + localUdp[i] + "/" + grant.hostVirtualIp.trim() + ":" + remoteUdp[i]);
-        }
-
-        args.add("--port-forward");
-        args.add("tcp://127.0.0.1:" + localPorts.localControlPort
-                + "/" + grant.hostVirtualIp.trim() + ":" + hostControlPort);
+        appendPortForwards(
+                args,
+                localPorts,
+                remotePorts,
+                HachimiModels.stripCidr(grant.hostVirtualIp),
+                hostControlPort
+        );
 
         args.add("--stun-servers");
         if (grant.stunServers != null && !grant.stunServers.isEmpty()) {
@@ -445,6 +925,32 @@ public final class EasyTierProcessManager {
         }
 
         return args;
+    }
+
+    private static void appendPortForwards(
+            List<String> args,
+            LocalPorts localPorts,
+            HachimiModels.SunshinePortBlock remotePorts,
+            String targetVirtualIp,
+            int hostControlPort
+    ) {
+        int[] localTcp = localPorts.sunshinePorts.streamTcpPorts();
+        int[] remoteTcp = remotePorts.streamTcpPorts();
+        for (int i = 0; i < localTcp.length; i++) {
+            args.add("--port-forward");
+            args.add("tcp://127.0.0.1:" + localTcp[i] + "/" + targetVirtualIp + ":" + remoteTcp[i]);
+        }
+
+        int[] localUdp = localPorts.sunshinePorts.streamUdpPorts();
+        int[] remoteUdp = remotePorts.streamUdpPorts();
+        for (int i = 0; i < localUdp.length; i++) {
+            args.add("--port-forward");
+            args.add("udp://127.0.0.1:" + localUdp[i] + "/" + targetVirtualIp + ":" + remoteUdp[i]);
+        }
+
+        args.add("--port-forward");
+        args.add("tcp://127.0.0.1:" + localPorts.localControlPort
+                + "/" + targetVirtualIp + ":" + hostControlPort);
     }
 
     private static LocalPorts allocateLocalPorts(int preferredBase) throws IOException {
@@ -490,7 +996,9 @@ public final class EasyTierProcessManager {
     ) throws IOException {
         int start = Math.max(1024, preferred);
         for (int port = start; port <= 65535; port++) {
-            if (port != excludedPort && !block.containsPort(port) && isTcpPortFree(port)) {
+            if (port != excludedPort
+                    && (block == null || !block.containsPort(port))
+                    && isTcpPortFree(port)) {
                 return port;
             }
         }
