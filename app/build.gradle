@@ -62,10 +62,7 @@ android {
                 }
             }
 
-            applicationId "com.limelight"
-//            applicationId "com.miHoYo.GenshinImpact"
-//            applicationId "com.antutu.ABenchMark"
-//            applicationId "ru.andr7e.deviceinfohw"
+            applicationId "dev.hachimi.android"
             dimension "root"
             buildConfigField "boolean", "ROOT_BUILD", "false"
         }
@@ -136,9 +133,9 @@ android {
             // is to please change the applicationId before you publish.
             //
             // TL;DR: Leave the following line alone!
-            applicationIdSuffix ".hachimi"
+            // Unified Hachimi Android package ID (dev.hachimi.android)
             resValue "string", "app_label", "Hachimi"
-            resValue "string", "app_label_root", "Moonlight (Root)"
+            resValue "string", "app_label_root", "Hachimi (Root)"
 
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
