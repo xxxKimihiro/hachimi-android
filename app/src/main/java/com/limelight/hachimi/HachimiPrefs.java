@@ -20,6 +20,7 @@ public final class HachimiPrefs {
     private static final String KEY_DEVICE_NAME = "device_name";
     private static final String KEY_CURTAIN_MODE = "curtain_mode";
     private static final String KEY_WALLPAPER_PATH = "wallpaper_path";
+    private static final String KEY_CUSTOM_BACKUP_PEERS = "custom_backup_peers";
 
     private final SharedPreferences prefs;
 
@@ -132,6 +133,14 @@ public final class HachimiPrefs {
 
     public void setWallpaperPath(String path) {
         prefs.edit().putString(KEY_WALLPAPER_PATH, path == null ? "" : path.trim()).apply();
+    }
+
+    public String getCustomBackupPeers() {
+        return prefs.getString(KEY_CUSTOM_BACKUP_PEERS, "").trim();
+    }
+
+    public void setCustomBackupPeers(String raw) {
+        prefs.edit().putString(KEY_CUSTOM_BACKUP_PEERS, raw == null ? "" : raw.trim()).apply();
     }
 
     public HachimiModels.CurtainConfig buildCurtainConfig() {

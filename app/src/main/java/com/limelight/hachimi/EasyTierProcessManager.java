@@ -18,9 +18,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Manages the embedded EasyTier process (`libeasytier_core.so`) in `--no-tun` mode
@@ -72,6 +75,17 @@ public final class EasyTierProcessManager {
             HachimiModels.EasyTierGrant grant,
             int hostControlPort
     ) throws IOException {
+        return start(hostname, grant, hostControlPort, Collections.emptyList());
+    }
+
+    public synchronized LocalPorts start(
+            String hostname,
+            HachimiModels.EasyTierGrant grant,
+            int hostControlPort,
+            List<String> extraPeerUris
+    ) throws IOException {
+        List<String> validatedExtraPeers = validateExtraPeerUris(extraPeerUris);
+
         stop();
         stopping = false;
 
@@ -89,7 +103,15 @@ public final class EasyTierProcessManager {
         LocalPorts ports = allocateLocalPorts(HachimiModels.DEFAULT_SUNSHINE_BASE_PORT);
         HachimiModels.SunshinePortBlock remotePorts =
                 new HachimiModels.SunshinePortBlock(HachimiModels.DEFAULT_SUNSHINE_BASE_PORT);
-        List<String> args = buildArgs(binaryPath, hostname, grant, ports, remotePorts, hostControlPort);
+        List<String> args = buildArgs(
+                binaryPath,
+                hostname,
+                grant,
+                ports,
+                remotePorts,
+                hostControlPort,
+                validatedExtraPeers
+        );
 
         LimeLog.info("Hachimi EasyTier starting in --no-tun mode: localBase="
                 + ports.sunshinePorts.basePort
@@ -292,14 +314,69 @@ public final class EasyTierProcessManager {
         }
     }
 
+    private static List<String> validateExtraPeerUris(List<String> extraPeerUris) {
+        List<String> validated = new ArrayList<>();
+        if (extraPeerUris == null || extraPeerUris.isEmpty()) {
+            return validated;
+        }
+        for (String raw : extraPeerUris) {
+            if (raw == null || raw.trim().isEmpty()) {
+                throw new IllegalArgumentException("备用牵线节点 URI 不能为空");
+            }
+            String uri = raw.trim();
+            for (int i = 0; i < uri.length(); i++) {
+                if (Character.isWhitespace(uri.charAt(i))) {
+                    throw new IllegalArgumentException("备用牵线节点 URI 格式非法（包含空白字符）: " + uri);
+                }
+            }
+            String lower = uri.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("udp://")) {
+                throw new IllegalArgumentException("备用牵线节点禁止使用 udp:// 协议: " + uri);
+            }
+            int schemeLen;
+            if (lower.startsWith("tcp://") || lower.startsWith("wss://")) {
+                schemeLen = 6;
+            } else if (lower.startsWith("ws://")) {
+                schemeLen = 5;
+            } else {
+                throw new IllegalArgumentException(
+                        "不支持的备用牵线节点协议 '" + uri + "'，仅允许 tcp://、ws://、wss://"
+                );
+            }
+            String rest = uri.substring(schemeLen);
+            int pathIdx = rest.indexOf('/');
+            int queryIdx = rest.indexOf('?');
+            int fragIdx = rest.indexOf('#');
+            int endIdx = rest.length();
+            if (pathIdx >= 0 && pathIdx < endIdx) {
+                endIdx = pathIdx;
+            }
+            if (queryIdx >= 0 && queryIdx < endIdx) {
+                endIdx = queryIdx;
+            }
+            if (fragIdx >= 0 && fragIdx < endIdx) {
+                endIdx = fragIdx;
+            }
+            String authority = rest.substring(0, endIdx);
+            if (authority.isEmpty() || authority.startsWith(":")) {
+                throw new IllegalArgumentException("备用牵线节点缺少主机地址: " + uri);
+            }
+            validated.add(uri);
+        }
+        return validated;
+    }
+
     private static List<String> buildArgs(
             String binaryPath,
             String hostname,
             HachimiModels.EasyTierGrant grant,
             LocalPorts localPorts,
             HachimiModels.SunshinePortBlock remotePorts,
-            int hostControlPort
+            int hostControlPort,
+            List<String> extraPeerUris
     ) {
+        List<String> validatedExtraPeers = validateExtraPeerUris(extraPeerUris);
+
         List<String> args = new ArrayList<>();
         args.add(binaryPath);
         args.add("--network-name");
@@ -323,9 +400,19 @@ public final class EasyTierProcessManager {
         args.add("-l");
         args.add("tcp://0.0.0.0:11010");
 
+        Set<String> seenRelays = new LinkedHashSet<>();
         for (HachimiModels.RelayPeer relay : grant.relays) {
-            args.add("-p");
-            args.add(relay.uri.trim());
+            String uri = relay.uri.trim();
+            if (seenRelays.add(uri)) {
+                args.add("-p");
+                args.add(uri);
+            }
+        }
+        for (String extraUri : validatedExtraPeers) {
+            if (seenRelays.add(extraUri)) {
+                args.add("-p");
+                args.add(extraUri);
+            }
         }
 
         int[] localTcp = localPorts.sunshinePorts.streamTcpPorts();

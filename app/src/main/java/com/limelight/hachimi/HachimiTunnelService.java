@@ -18,6 +18,8 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -342,10 +344,13 @@ public final class HachimiTunnelService extends Service {
         publishState(State.CONNECTING, activeHostName, 0, activeSessionId, "");
 
         try {
+            String rawBackupPeers = new HachimiPrefs(this).getCustomBackupPeers();
+            List<String> extraPeerUris = parseBackupPeerUris(rawBackupPeers);
             EasyTierProcessManager.LocalPorts ports = processManager.start(
                     currentDeviceName,
                     sessionResp.grant,
-                    sessionResp.hostControlPort
+                    sessionResp.hostControlPort,
+                    extraPeerUris
             );
             if (gen != connectionGeneration) {
                 return;
@@ -445,6 +450,21 @@ public final class HachimiTunnelService extends Service {
         }
 
         bestEffortDeleteSignalingSession(sigUrl, token, sid);
+    }
+
+    private static List<String> parseBackupPeerUris(String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return result;
+        }
+        String[] parts = raw.split("[\\r\\n,]+");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                result.add(trimmed);
+            }
+        }
+        return result;
     }
 
     private static void bestEffortDeleteSignalingSession(String sigUrl, String token, String sid) {

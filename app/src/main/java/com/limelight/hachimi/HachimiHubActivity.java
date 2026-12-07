@@ -97,6 +97,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
 
     // Signaling & Auth Views
     private EditText signalingUrlInput;
+    private EditText backupPeersInput;
     private LinearLayout authFormBox;
     private LinearLayout authLoggedInBox;
     private EditText usernameInput;
@@ -282,6 +283,32 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         signalingUrlInput.setText(prefs.getSignalingUrl());
         authCard.addView(signalingUrlInput, marginTop(dp(8)));
 
+        authCard.addView(createHintText("备用牵线地址（选填，不填则仅用公共节点）"), marginTop(dp(10)));
+
+        LinearLayout backupPeersRow = new LinearLayout(this);
+        backupPeersRow.setOrientation(LinearLayout.HORIZONTAL);
+        backupPeersRow.setGravity(Gravity.CENTER_VERTICAL);
+        authCard.addView(backupPeersRow, marginTop(dp(6)));
+
+        backupPeersInput = createInput("wss://your-domain/hachimi-et",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        backupPeersInput.setSingleLine(false);
+        backupPeersInput.setMinLines(1);
+        backupPeersInput.setMaxLines(3);
+        backupPeersInput.setText(prefs.getCustomBackupPeers());
+        LinearLayout.LayoutParams backupInputLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        backupInputLp.rightMargin = dp(8);
+        backupPeersRow.addView(backupPeersInput, backupInputLp);
+
+        Button saveBackupPeersBtn = createButton("保存", COLOR_ACCENT_SOFT, COLOR_TEXT_PRIMARY);
+        saveBackupPeersBtn.setOnClickListener(v -> {
+            String saved = saveBackupPeersFromUi();
+            toast(saved.isEmpty() ? "已清空备用牵线地址（仅使用公共节点）" : "已保存备用牵线地址");
+        });
+        backupPeersRow.addView(saveBackupPeersBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+
         authFormBox = new LinearLayout(this);
         authFormBox.setOrientation(LinearLayout.VERTICAL);
         authCard.addView(authFormBox, marginTop(dp(8)));
@@ -462,6 +489,12 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         prefs.setWallpaperPath(wallpaperPathInput.getText().toString().trim());
     }
 
+    private String saveBackupPeersFromUi() {
+        String raw = backupPeersInput.getText().toString().trim();
+        prefs.setCustomBackupPeers(raw);
+        return prefs.getCustomBackupPeers();
+    }
+
     private String readAndSaveSignalingUrl() {
         String url = signalingUrlInput.getText().toString().trim();
         if (url.isEmpty()) {
@@ -627,6 +660,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
             toast("请先登录账号");
             return;
         }
+        saveBackupPeersFromUi();
         saveCurtainPrefsFromUi();
         final HachimiModels.CurtainConfig curtain = prefs.buildCurtainConfig();
 
@@ -673,6 +707,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
             toast("请输入 9 位协助码和 6 位访问密码");
             return;
         }
+        saveBackupPeersFromUi();
         saveCurtainPrefsFromUi();
         final HachimiModels.CurtainConfig curtain = prefs.buildCurtainConfig();
 
