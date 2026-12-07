@@ -148,9 +148,17 @@ public final class HachimiTunnelService extends Service {
     }
 
     public static void disconnect(Context context) {
-        Intent intent = new Intent(context, HachimiTunnelService.class);
+        if (activeInstance == null && currentState == State.IDLE) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        Intent intent = new Intent(appContext, HachimiTunnelService.class);
         intent.setAction(ACTION_DISCONNECT);
-        context.startService(intent);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appContext.startForegroundService(intent);
+        } else {
+            appContext.startService(intent);
+        }
     }
 
     /**

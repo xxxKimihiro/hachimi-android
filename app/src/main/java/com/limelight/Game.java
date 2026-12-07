@@ -53,6 +53,7 @@ import com.limelight.extensions.input.ImeAsciiInputExtension;
 // EXTENSION DEVELOPMENT [EXT-IME-ASCII-INPUT] [MODIFIED] END
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.hachimi.HachimiTunnelService;
 import com.limelight.haptics.PcmHapticsBackend;
 import com.limelight.log.HapticsTelemetry;
 import com.limelight.log.StreamNetworkMonitor;
@@ -2257,7 +2258,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (tailcatSession) {
             finishRemotePlay();
         } else if (connecting || connected) {
-            stopConnection();
+            if (isQuitSteamingFlag) {
+                quitStreamingScheduledAfterStop = true;
+                stopConnection(this::dispatchQuitStreamingIfNeeded);
+            } else {
+                stopConnection();
+            }
+        } else if (isQuitSteamingFlag && !quitStreamingScheduledAfterStop) {
+            dispatchQuitStreamingIfNeeded();
         }
 
         String finalSessionState = buildSessionStateText();
@@ -2435,11 +2443,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             displayedFailureDialog = true;
             if (tailcatSession) {
                 finishRemotePlay();
+            } else if (isQuitSteamingFlag) {
+                quitStreamingScheduledAfterStop = true;
+                stopConnection(this::dispatchQuitStreamingIfNeeded);
             } else {
                 stopConnection();
-                if (isQuitSteamingFlag) {
-                    new Handler().postDelayed(this::quitSteaming, 200);
-                }
             }
             if (prefConfig.enableLatencyToast) {
                 int averageEndToEndLat = decoderRenderer.getAverageEndToEndLatency();
@@ -2491,6 +2499,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                         .putInt("LastNotifiedCrashCount", 0)
                         .apply();
             }
+        } else if (isQuitSteamingFlag && !quitStreamingScheduledAfterStop) {
+            dispatchQuitStreamingIfNeeded();
         }
         finish();
     }
@@ -2582,7 +2592,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                     // Quit
                     case KeyEvent.KEYCODE_Q:
-                        finish();
+                        disconnect();
                         break;
 
                     // Toggle cursor visibility
@@ -4177,10 +4187,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void finishRemotePlayAfterNativeStop() {
-        if (isQuitSteamingFlag && streamReqBean != null) {
-            LimeLog.info("Remote Play native stream stopped; asking host to close the session");
-            ServerHelper.doQuit(this, streamReqBean, true,
-                    () -> runOnUiThread(this::closeRemotePlayBridge));
+        if (isQuitSteamingFlag && !quitSteamingDispatched) {
+            quitSteamingDispatched = true;
+            final Context appContext = getApplicationContext();
+            final Runnable afterQuit = () -> {
+                if (HachimiTunnelService.hasActiveTunnel()) {
+                    LimeLog.info("Hachimi tunnel active on remote play quit; sending EndSession and disconnecting");
+                    HachimiTunnelService.disconnect(appContext);
+                }
+                runOnUiThread(this::closeRemotePlayBridge);
+            };
+            if (streamReqBean != null) {
+                LimeLog.info("Remote Play native stream stopped; asking host to close the session");
+                ServerHelper.doQuit(this, streamReqBean, true, afterQuit);
+            } else {
+                afterQuit.run();
+            }
         } else {
             closeRemotePlayBridge();
         }
@@ -6230,6 +6252,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     public void disconnect() {
+        isQuitSteamingFlag = true;
+        finish();
+    }
+
+    public void detachStreamKeepSession() {
+        isQuitSteamingFlag = false;
         finish();
     }
 
@@ -7081,9 +7109,35 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     //是否退出串流
     public boolean isQuitSteamingFlag;
+    private boolean quitStreamingScheduledAfterStop;
+    private boolean quitSteamingDispatched;
 
     public void quitSteaming(){
-        ServerHelper.doQuit(this,streamReqBean, null);
+        isQuitSteamingFlag = true;
+        dispatchQuitStreamingIfNeeded();
+    }
+
+    private void dispatchQuitStreamingIfNeeded() {
+        if (!isQuitSteamingFlag || quitSteamingDispatched) {
+            return;
+        }
+        quitSteamingDispatched = true;
+
+        final Context appContext = getApplicationContext();
+        final Runnable closeTunnelIfActive = () -> {
+            if (HachimiTunnelService.hasActiveTunnel()) {
+                LimeLog.info("Hachimi tunnel active on stream quit; sending EndSession and disconnecting");
+                HachimiTunnelService.disconnect(appContext);
+            }
+        };
+
+        if (streamReqBean != null) {
+            // Stop native stream first, then send /cancel on ServerHelper's background thread
+            // with bounded read timeout before tearing down the local 127.0.0.1 tunnel.
+            ServerHelper.doQuit(this, streamReqBean, true, closeTunnelIfActive);
+        } else {
+            closeTunnelIfActive.run();
+        }
     }
 
     private AXFloatingView floatingView;

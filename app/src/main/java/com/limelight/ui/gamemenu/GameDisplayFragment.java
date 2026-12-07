@@ -130,7 +130,7 @@ public class GameDisplayFragment extends BaseGameMenuDialog implements View.OnCl
 
     private String fsrHdrOutputPending = "native";
 
-    private String gamepadEmulationPending = PreferenceConfiguration.GAMEPAD_EMULATION_AUTO;
+    private String gamepadEmulationPending = PreferenceConfiguration.DEFAULT_GAMEPAD_EMULATION;
 
     private boolean ds5ControllerSpeakerPending;
 

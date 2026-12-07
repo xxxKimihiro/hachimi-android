@@ -187,10 +187,10 @@
             android:summary="@string/summary_gamepad_emulation"
             android:entries="@array/gamepad_emulation_names"
             android:entryValues="@array/gamepad_emulation_values"
-            android:defaultValue="auto" />
+            android:defaultValue="x360" />
         <com.limelight.preferences.SeekBarPreference
             android:key="seekbar_deadzone"
-            android:defaultValue="7"
+            android:defaultValue="3"
             android:max="50"
             android:summary="@string/summary_seekbar_deadzone"
             android:text="@string/suffix_seekbar_deadzone"

@@ -254,18 +254,18 @@ public class GameMenuFragment extends BaseGameMenuDialog implements View.OnClick
             return;
         }
 
-        //断开链接
+        // 暂离画面（仅关闭本地串流画面，保留远端 Sunshine 会话）
         if(v.getId()==R.id.btn_unlink){
             dismiss();
             if(game!=null){
-                game.finish();
+                game.detachStreamKeepSession();
             }
             return;
         }
+        // 断开连接（结束 Sunshine 会话、释放远端虚拟手柄并关闭活跃 Hachimi 隧道）
         if(v.getId()==R.id.btn_exit){
             dismiss();
             if(game!=null){
-                game.isQuitSteamingFlag=true;
                 game.disconnect();
             }
             return;

@@ -1,6 +1,7 @@
 package com.limelight.utils;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.widget.Toast;
 
@@ -219,7 +220,8 @@ public class ServerHelper {
                               final StreamReqBean reqBean,
                               final boolean boundedRead,
                               final Runnable onComplete) {
-        Toast.makeText(parent, parent.getResources().getString(R.string.applist_quit_app) + " " + reqBean.getAppName() + "...", Toast.LENGTH_SHORT).show();
+        final Context appContext = parent.getApplicationContext();
+        Toast.makeText(appContext, appContext.getResources().getString(R.string.applist_quit_app) + " " + reqBean.getAppName() + "...", Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -227,11 +229,11 @@ public class ServerHelper {
                 String message;
                 try {
                     httpConn = new NvHTTP(reqBean.getActiveAddress(), reqBean.getHttpsPort(),
-                            reqBean.getUniqueId(), reqBean.getServerCert(), PlatformBinding.getCryptoProvider(parent));
+                            reqBean.getUniqueId(), reqBean.getServerCert(), PlatformBinding.getCryptoProvider(appContext));
                     if (httpConn.quitApp(boundedRead)) {
-                        message = parent.getResources().getString(R.string.applist_quit_success) + " " + reqBean.getAppName();
+                        message = appContext.getResources().getString(R.string.applist_quit_success) + " " + reqBean.getAppName();
                     } else {
-                        message = parent.getResources().getString(R.string.applist_quit_fail) + " " + reqBean.getAppName();
+                        message = appContext.getResources().getString(R.string.applist_quit_fail) + " " + reqBean.getAppName();
                     }
                 } catch (HostHttpResponseException e) {
                     if (e.getErrorCode() == 599) {
@@ -243,9 +245,9 @@ public class ServerHelper {
                         message = e.getMessage();
                     }
                 } catch (UnknownHostException e) {
-                    message = parent.getResources().getString(R.string.error_unknown_host);
+                    message = appContext.getResources().getString(R.string.error_unknown_host);
                 } catch (FileNotFoundException e) {
-                    message = parent.getResources().getString(R.string.error_404);
+                    message = appContext.getResources().getString(R.string.error_404);
                 } catch (IOException | XmlPullParserException e) {
                     message = e.getMessage();
                     e.printStackTrace();
@@ -259,7 +261,7 @@ public class ServerHelper {
                 parent.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        Toast.makeText(parent, toastMessage, Toast.LENGTH_LONG).show();
+                        Toast.makeText(appContext, toastMessage, Toast.LENGTH_LONG).show();
                     }
                 });
             }

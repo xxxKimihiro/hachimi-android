@@ -79,11 +79,11 @@ public class PreferenceConfiguration {
      * @return normalized preference value
      */
     public static String normalizeGamepadEmulation(String value) {
-        if (GAMEPAD_EMULATION_X360.equals(value) || GAMEPAD_EMULATION_DS4.equals(value) ||
-                GAMEPAD_EMULATION_DS5.equals(value)) {
+        if (GAMEPAD_EMULATION_AUTO.equals(value) || GAMEPAD_EMULATION_X360.equals(value) ||
+                GAMEPAD_EMULATION_DS4.equals(value) || GAMEPAD_EMULATION_DS5.equals(value)) {
             return value;
         }
-        return GAMEPAD_EMULATION_AUTO;
+        return DEFAULT_GAMEPAD_EMULATION;
     }
     private static final String STRETCH_PREF_STRING = "checkbox_stretch_video";
     private static final String SOPS_PREF_STRING = "checkbox_enable_sops";
@@ -140,6 +140,9 @@ public class PreferenceConfiguration {
     public static final String GAMEPAD_EMULATION_X360 = "x360";
     public static final String GAMEPAD_EMULATION_DS4 = "ds4";
     public static final String GAMEPAD_EMULATION_DS5 = "ds5";
+    // 默认优先 X360 以获得最低蓝牙/输入延迟与最佳游戏兼容性（避免 auto 协商成 DS4/DS5 高频反馈/陀螺仪拖慢蓝牙）；
+    // 需要原生 DS5 自适应扳机/PCM 触觉或 DS4 陀螺仪的用户可随时在设置或串流显示菜单中切回 DS4/DS5。
+    public static final String DEFAULT_GAMEPAD_EMULATION = GAMEPAD_EMULATION_X360;
     public static final String KEEP_VIDEO_ZOOM_ON_DISABLE_PREF_STRING = "checkbox_keep_video_zoom_on_disable";
     public static final String KEYBOARD_ESC_OPENS_GAME_MENU_PREF_STRING = "checkbox_keyboard_esc_opens_game_menu";
 
@@ -167,7 +170,7 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_SOPS = true;
     private static final boolean DEFAULT_DISABLE_TOASTS = false;
     private static final boolean DEFAULT_HOST_AUDIO = false;
-    private static final int DEFAULT_DEADZONE = 7;
+    private static final int DEFAULT_DEADZONE = 3;
     private static final int DEFAULT_OPACITY = 38;
     public static final String DEFAULT_LANGUAGE = "default";
     private static final boolean DEFAULT_MULTI_CONTROLLER = true;
@@ -1120,7 +1123,7 @@ public class PreferenceConfiguration {
         config.gamepadMotionSensors = prefs.getBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, DEFAULT_GAMEPAD_MOTION_SENSORS);
         config.gamepadMotionSensorsFallbackToDevice = prefs.getBoolean(GAMEPAD_MOTION_FALLBACK_PREF_STRING, DEFAULT_GAMEPAD_MOTION_FALLBACK);
         config.gamepadEmulation = normalizeGamepadEmulation(prefs.getString(
-                GAMEPAD_EMULATION_PREF_STRING, GAMEPAD_EMULATION_AUTO));
+                GAMEPAD_EMULATION_PREF_STRING, DEFAULT_GAMEPAD_EMULATION));
         config.ds5ControllerSpeakerEnabled = prefs.getBoolean(
                 DS5_CONTROLLER_SPEAKER_PREF_STRING, false);
         config.ds5NativePcmEnabled = prefs.getBoolean(DS5_NATIVE_PCM_PREF_STRING, true);
