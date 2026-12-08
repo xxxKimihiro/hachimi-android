@@ -11,7 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -63,17 +63,18 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
 
     private static final int REQ_POST_NOTIFICATIONS = 48102;
 
-    private static final int COLOR_BG = Color.parseColor("#050711");
-    private static final int COLOR_CARD = Color.parseColor("#141329");
-    private static final int COLOR_INPUT_BG = Color.parseColor("#090B1A");
-    private static final int COLOR_BORDER = Color.parseColor("#24FFFFFF");
-    private static final int COLOR_TEXT_PRIMARY = Color.parseColor("#F7F5FF");
-    private static final int COLOR_TEXT_SECONDARY = Color.parseColor("#A5A0B8");
-    private static final int COLOR_ACCENT = Color.parseColor("#7C3AED");
-    private static final int COLOR_ACCENT_SOFT = Color.parseColor("#2A7C3AED");
-    private static final int COLOR_CONNECTED = Color.parseColor("#42D69B");
-    private static final int COLOR_WARNING = Color.parseColor("#FFB454");
-    private static final int COLOR_DESTRUCTIVE = Color.parseColor("#FF6B7A");
+    private static final int COLOR_BG = 0xFFFAF6F0;
+    private static final int COLOR_CARD = 0xFFFFFFFF;
+    private static final int COLOR_INPUT_BG = 0xFFFBF8F3;
+    private static final int COLOR_BORDER = 0xFFEAE0D2;
+    private static final int COLOR_TEXT_PRIMARY = 0xFF2B2118;
+    private static final int COLOR_TEXT_SECONDARY = 0xFF6E5E4F;
+    private static final int COLOR_ACCENT = 0xFFD97706;
+    private static final int COLOR_ACCENT_SOFT = 0xFFF3ECE1;
+    private static final int COLOR_ON_ACCENT = 0xFFFFFFFF;
+    private static final int COLOR_CONNECTED = 0xFF15803D;
+    private static final int COLOR_WARNING = 0xFFB45309;
+    private static final int COLOR_DESTRUCTIVE = 0xFFDC2626;
 
     private HachimiPrefs prefs;
     private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
@@ -201,6 +202,14 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
             window.setStatusBarColor(COLOR_BG);
             window.setNavigationBarColor(COLOR_BG);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            View decor = window.getDecorView();
+            int flags = decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            decor.setSystemUiVisibility(flags);
+        }
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -291,7 +300,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         halfRoomBtn.rightMargin = dp(8);
         roomBtnRow.addView(copyInviteBtn, halfRoomBtn);
 
-        Button importInviteBtn = createButton("导入房间口令", COLOR_ACCENT, COLOR_TEXT_PRIMARY);
+        Button importInviteBtn = createButton("导入房间口令", COLOR_ACCENT, COLOR_ON_ACCENT);
         importInviteBtn.setOnClickListener(v -> showImportInviteDialog());
         roomBtnRow.addView(importInviteBtn, new LinearLayout.LayoutParams(0, dp(42), 1f));
 
@@ -310,7 +319,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         activeControlsBox.setVisibility(View.GONE);
         statusCard.addView(activeControlsBox, marginTop(dp(12)));
 
-        enterMoonlightButton = createButton("添加 127.0.0.1 并进入 Moonlight 秒连", COLOR_ACCENT, COLOR_TEXT_PRIMARY);
+        enterMoonlightButton = createButton("添加 127.0.0.1 并进入 Moonlight 秒连", COLOR_ACCENT, COLOR_ON_ACCENT);
         enterMoonlightButton.setOnClickListener(v -> addLocalHostAndReturnToMoonlight());
         activeControlsBox.addView(enterMoonlightButton, fullWidthLp(dp(44)));
 
@@ -331,7 +340,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         pinRow.addView(sendPinButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
 
-        disconnectButton = createButton("断开隧道并关闭远端隐私屏", COLOR_DESTRUCTIVE, COLOR_BG);
+        disconnectButton = createButton("断开隧道并关闭远端隐私屏", COLOR_DESTRUCTIVE, COLOR_ON_ACCENT);
         disconnectButton.setOnClickListener(v -> {
             pendingAutoLaunchToMoonlight = false;
             HachimiTunnelService.disconnect(this);
@@ -353,7 +362,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         hostsHeader.addView(hostsTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        scanPeersButton = createButton("扫描在线电脑", COLOR_ACCENT, COLOR_TEXT_PRIMARY);
+        scanPeersButton = createButton("扫描在线电脑", COLOR_ACCENT, COLOR_ON_ACCENT);
         scanPeersButton.setOnClickListener(v -> onScanRoomPeers());
         hostsHeader.addView(scanPeersButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
@@ -473,6 +482,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         signalingEnabledCheckbox.setText("启用自建信令服（兼容旧版账号 / 9 位协助码）");
         signalingEnabledCheckbox.setTextColor(COLOR_TEXT_PRIMARY);
         signalingEnabledCheckbox.setTextSize(13f);
+        applyControlTint(signalingEnabledCheckbox);
         signalingEnabledCheckbox.setChecked(prefs.isSignalingEnabled());
         signalingEnabledCheckbox.setOnCheckedChangeListener((buttonView, isChecked) -> {
             prefs.setSignalingEnabled(isChecked);
@@ -501,7 +511,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         authBtnRow.setOrientation(LinearLayout.HORIZONTAL);
         authFormBox.addView(authBtnRow, marginTop(dp(10)));
 
-        Button loginBtn = createButton("登录", COLOR_ACCENT, COLOR_TEXT_PRIMARY);
+        Button loginBtn = createButton("登录", COLOR_ACCENT, COLOR_ON_ACCENT);
         loginBtn.setOnClickListener(v -> onAuthSubmit(false));
         LinearLayout.LayoutParams halfBtn = new LinearLayout.LayoutParams(0, dp(42), 1f);
         halfBtn.rightMargin = dp(8);
@@ -564,7 +574,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         passcodeInput = createInput("6 位密码", InputType.TYPE_CLASS_NUMBER);
         codeRow.addView(passcodeInput, new LinearLayout.LayoutParams(0, dp(42), 1f));
 
-        Button redeemBtn = createButton("协助码直连", COLOR_ACCENT, COLOR_TEXT_PRIMARY);
+        Button redeemBtn = createButton("协助码直连", COLOR_ACCENT, COLOR_ON_ACCENT);
         redeemBtn.setOnClickListener(v -> onRedeemPairCode());
         LinearLayout.LayoutParams redeemLp = fullWidthLp(dp(42));
         redeemLp.topMargin = dp(10);
@@ -800,11 +810,16 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
                 String vip = HachimiModels.stripCidr(peer.virtualIp);
                 onlineIps.add(vip);
                 count++;
+                int metaColor = (HachimiModels.RoomPeerInfo.TUNNEL_RELAY_TCP.equals(peer.tunnel)
+                        || HachimiModels.RoomPeerInfo.TUNNEL_CONNECTING.equals(peer.tunnel))
+                        ? COLOR_WARNING
+                        : COLOR_CONNECTED;
                 addRoomHostRow(
                         TextUtils.isEmpty(peer.hostname) ? vip : peer.hostname,
                         vip,
                         true,
-                        formatPeerMeta(peer, vip)
+                        formatPeerMeta(peer, vip),
+                        metaColor
                 );
             }
         }
@@ -824,7 +839,8 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
                     displayName,
                     vip,
                     false,
-                    "历史主机 · " + vip + " · 点击直接重连"
+                    "历史主机 · " + vip + " · 点击直接重连",
+                    COLOR_TEXT_SECONDARY
             );
         }
 
@@ -840,7 +856,8 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
             final String hostname,
             final String virtualIp,
             final boolean isOnline,
-            final String metaText
+            final String metaText,
+            final int metaColor
     ) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -864,7 +881,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
 
         TextView metaTv = new TextView(this);
         metaTv.setText(metaText);
-        metaTv.setTextColor(isOnline ? COLOR_CONNECTED : COLOR_TEXT_SECONDARY);
+        metaTv.setTextColor(metaColor);
         metaTv.setTextSize(11f);
         infoCol.addView(metaTv);
 
@@ -886,7 +903,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         Button connectBtn = createButton(
                 "一键连接",
                 isOnline ? COLOR_ACCENT : COLOR_ACCENT_SOFT,
-                COLOR_TEXT_PRIMARY
+                isOnline ? COLOR_ON_ACCENT : COLOR_TEXT_PRIMARY
         );
         connectBtn.setOnClickListener(v -> connectToRoomHost(virtualIp, hostname));
         row.addView(connectBtn, new LinearLayout.LayoutParams(
@@ -1128,7 +1145,7 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
             Button connectBtn = createButton(
                     d.online ? "一键连接" : "离线",
                     d.online ? COLOR_ACCENT : COLOR_CARD,
-                    d.online ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY
+                    d.online ? COLOR_ON_ACCENT : COLOR_TEXT_SECONDARY
             );
             connectBtn.setEnabled(d.online);
             connectBtn.setOnClickListener(v -> connectToCloudDevice(d));
@@ -1457,7 +1474,8 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), COLOR_BORDER);
+        int strokeColor = (bgColor == COLOR_ACCENT || bgColor == COLOR_DESTRUCTIVE) ? bgColor : COLOR_BORDER;
+        bg.setStroke(dp(1), strokeColor);
         btn.setBackground(bg);
         btn.setPadding(dp(12), 0, dp(12), 0);
         return btn;
@@ -1468,7 +1486,22 @@ public final class HachimiHubActivity extends Activity implements HachimiTunnelS
         rb.setText(label);
         rb.setTextColor(COLOR_TEXT_PRIMARY);
         rb.setTextSize(13f);
+        applyControlTint(rb);
         return rb;
+    }
+
+    private void applyControlTint(android.widget.CompoundButton button) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            int[][] states = new int[][]{
+                    new int[]{android.R.attr.state_checked},
+                    new int[]{}
+            };
+            int[] colors = new int[]{
+                    COLOR_ACCENT,
+                    COLOR_TEXT_SECONDARY
+            };
+            button.setButtonTintList(new ColorStateList(states, colors));
+        }
     }
 
     private LinearLayout.LayoutParams fullWidthLp(int heightPx) {

@@ -47,7 +47,6 @@ public final class EasyTierProcessManager {
 
     private static final List<String> DEFAULT_PUBLIC_RELAYS = Arrays.asList(
             "tcp://1.117.47.174:11010",
-            "tcp://1.117.221.112:11010",
             "tcp://1.13.173.155:11010"
     );
 
@@ -819,7 +818,6 @@ public final class EasyTierProcessManager {
         args.add("--ipv4");
         args.add(localVirtualIp + "/16");
         args.add("--no-tun");
-        args.add("--disable-upnp");
         // Mobile IPv6 direct connection enabled: deliberately omit --disable-ipv6
         args.add("--multi-thread");
         args.add("--rpc-portal");
@@ -878,7 +876,6 @@ public final class EasyTierProcessManager {
         args.add("--ipv4");
         args.add(HachimiModels.stripCidr(grant.controllerVirtualIp) + "/16");
         args.add("--no-tun");
-        args.add("--disable-upnp");
         // Mobile IPv6 direct connection enabled: deliberately omit --disable-ipv6
         args.add("--multi-thread");
         args.add("--rpc-portal");
