@@ -66,6 +66,9 @@ public final class HachimiTunnelService extends Service {
     private static final String CHANNEL_ID = "hachimi_tunnel";
     private static final int NOTIFICATION_ID = 48101;
     private static final long CONTROL_WAIT_TIMEOUT_MS = 15000L;
+    private static final long HOST_CONTROL_READY_TIMEOUT_MS = 20000L;
+    private static final int HOST_CONTROL_PROBE_TIMEOUT_MS = 2000;
+    private static final long HOST_CONTROL_PROBE_INTERVAL_MS = 500L;
     private static final long DISCOVERY_WAIT_TIMEOUT_MS = 10000L;
 
     private static final CopyOnWriteArraySet<TunnelListener> listeners = new CopyOnWriteArraySet<>();
@@ -616,7 +619,6 @@ public final class HachimiTunnelService extends Service {
                 return;
             }
 
-            long startMs = System.currentTimeMillis();
             processManager.waitForControlPort(CONTROL_WAIT_TIMEOUT_MS);
             if (gen != connectionGeneration) {
                 return;
@@ -624,11 +626,11 @@ public final class HachimiTunnelService extends Service {
 
             String controlToken = HachimiModels.deriveRoomControlToken(roomName, roomSecret);
             HostControlClient client = new HostControlClient(ports.localControlPort, controlToken);
-            long curtainDeadline = Math.max(
-                    startMs + CONTROL_WAIT_TIMEOUT_MS,
-                    System.currentTimeMillis() + 8000L
-            );
-            applyCurtainWithMeshRetry(client, activeSessionId, curtainConfig, curtainDeadline);
+            waitForHostControlReady(gen, client, activeSessionId);
+            if (gen != connectionGeneration) {
+                return;
+            }
+            applyCurtain(client, activeSessionId, curtainConfig);
             if (gen != connectionGeneration) {
                 return;
             }
@@ -702,18 +704,17 @@ public final class HachimiTunnelService extends Service {
                 return;
             }
 
-            long startMs = System.currentTimeMillis();
             processManager.waitForControlPort(CONTROL_WAIT_TIMEOUT_MS);
             if (gen != connectionGeneration) {
                 return;
             }
 
             HostControlClient client = new HostControlClient(ports.localControlPort, sessionResp.controlToken);
-            long curtainDeadline = Math.max(
-                    startMs + CONTROL_WAIT_TIMEOUT_MS,
-                    System.currentTimeMillis() + 8000L
-            );
-            applyCurtainWithMeshRetry(client, activeSessionId, curtainConfig, curtainDeadline);
+            waitForHostControlReady(gen, client, activeSessionId);
+            if (gen != connectionGeneration) {
+                return;
+            }
+            applyCurtain(client, activeSessionId, curtainConfig);
             if (gen != connectionGeneration) {
                 return;
             }
@@ -738,29 +739,60 @@ public final class HachimiTunnelService extends Service {
         }
     }
 
-    private void applyCurtainWithMeshRetry(
+    private void waitForHostControlReady(
+            int gen,
             HostControlClient client,
-            String sessionId,
-            HachimiModels.CurtainConfig curtain,
-            long deadlineMs
+            String sessionId
     ) throws IOException, InterruptedException {
-        HachimiModels.CurtainConfig targetCurtain = curtain != null
-                ? curtain : HachimiModels.CurtainConfig.virtualDisplayBlackout();
+        long deadline = System.currentTimeMillis() + HOST_CONTROL_READY_TIMEOUT_MS;
         IOException lastError = null;
         while (true) {
+            if (gen != connectionGeneration) {
+                return;
+            }
             if (!processManager.isRunning()) {
-                throw new IOException("EasyTier exited while negotiating host control channel");
+                throw new IOException("EasyTier 子进程在等待远端控制通道就绪时提前退出");
             }
             try {
-                client.setCurtain(sessionId, targetCurtain);
-                return;
+                HachimiModels.HostControlResponse resp = client.getStatus(sessionId, HOST_CONTROL_PROBE_TIMEOUT_MS);
+                if (resp != null && resp.ok) {
+                    return;
+                }
+            } catch (HostControlClient.HostRejectedException e) {
+                throw new IOException("远端主机拒绝连接（鉴权失败或命令被拒绝）: " + e.getMessage(), e);
             } catch (IOException e) {
                 lastError = e;
-                if (System.currentTimeMillis() >= deadlineMs) {
-                    throw lastError;
-                }
-                Thread.sleep(500L);
             }
+
+            if (gen != connectionGeneration) {
+                return;
+            }
+            if (!processManager.isRunning()) {
+                throw new IOException("EasyTier 子进程在等待远端控制通道就绪时提前退出");
+            }
+
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                String detail = (lastError != null && lastError.getMessage() != null && !lastError.getMessage().trim().isEmpty())
+                        ? "（最后错误: " + lastError.getMessage() + "）"
+                        : "";
+                throw new IOException("等待远端主机控制通道就绪超时（20s），请检查双方网络、房间口令或远端 Hachimi 主机端是否已启动" + detail, lastError);
+            }
+            Thread.sleep(Math.min(HOST_CONTROL_PROBE_INTERVAL_MS, remaining));
+        }
+    }
+
+    private void applyCurtain(
+            HostControlClient client,
+            String sessionId,
+            HachimiModels.CurtainConfig curtain
+    ) throws IOException {
+        HachimiModels.CurtainConfig targetCurtain = curtain != null
+                ? curtain : HachimiModels.CurtainConfig.virtualDisplayBlackout();
+        try {
+            client.setCurtain(sessionId, targetCurtain);
+        } catch (HostControlClient.HostRejectedException e) {
+            throw new IOException("远端主机拒绝设置隐私屏: " + e.getMessage(), e);
         }
     }
 

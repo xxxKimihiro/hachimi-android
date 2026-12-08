@@ -16,6 +16,12 @@ import java.nio.charset.StandardCharsets;
  * exposed at 127.0.0.1:<localControlPort> via EasyTier --port-forward.
  */
 public final class HostControlClient {
+    public static final class HostRejectedException extends IOException {
+        public HostRejectedException(String message) {
+            super(message);
+        }
+    }
+
     private static final int TIMEOUT_MS = 5000;
 
     private final int localControlPort;
@@ -38,12 +44,18 @@ public final class HostControlClient {
     }
 
     public HachimiModels.HostControlResponse sendCommand(HachimiModels.HostControlCommand command) throws IOException {
+        return sendCommand(command, TIMEOUT_MS);
+    }
+
+    public HachimiModels.HostControlResponse sendCommand(HachimiModels.HostControlCommand command, int timeoutMs)
+            throws IOException {
+        int effectiveTimeout = timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
         HachimiModels.HostControlEnvelope envelope = new HachimiModels.HostControlEnvelope(controlToken, command);
         String payload = gson.toJson(envelope) + "\n";
 
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress("127.0.0.1", localControlPort), TIMEOUT_MS);
-            socket.setSoTimeout(TIMEOUT_MS);
+            socket.connect(new InetSocketAddress("127.0.0.1", localControlPort), effectiveTimeout);
+            socket.setSoTimeout(effectiveTimeout);
 
             BufferedWriter writer = new BufferedWriter(
                     new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
@@ -65,10 +77,18 @@ public final class HostControlClient {
                 String msg = response.message != null && !response.message.trim().isEmpty()
                         ? response.message
                         : "Host rejected control command without details";
-                throw new IOException(msg);
+                throw new HostRejectedException(msg);
             }
             return response;
         }
+    }
+
+    public HachimiModels.HostControlResponse getStatus(String sessionId) throws IOException {
+        return sendCommand(HachimiModels.HostControlCommand.getStatus(sessionId));
+    }
+
+    public HachimiModels.HostControlResponse getStatus(String sessionId, int timeoutMs) throws IOException {
+        return sendCommand(HachimiModels.HostControlCommand.getStatus(sessionId), timeoutMs);
     }
 
     public HachimiModels.HostControlResponse approvePairingPin(String sessionId, String pin, String clientName)
